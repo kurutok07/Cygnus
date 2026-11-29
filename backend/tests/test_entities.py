@@ -393,27 +393,12 @@ def _login(email: str, role: str, grants: list[tuple[str, str, str | None]]):
         "totp_code": pyotp.TOTP(secret).now(),
     })
     assert r.status_code == 200, r.text
-    return c
+    return c, str(row["id"])
 
 
 @pytest.fixture(scope="module")
 def admin(fleet):
-    return _login(f"ent-admin-{TAG}@example.com", "superadmin", [])
-
-
-@pytest.fixture(scope="module")
-def half_blind(fleet):
-    """
-    A member who may read incidents on server A and nothing on server B.
-
-    This is the user the scoping assertions are for. Server B is not theirs
-    to know about, including whether anything on it has ever been touched by
-    an address they can see.
-    """
-    return _login(
-        f"ent-member-{TAG}@example.com", "member",
-        [("incidents", "read", fleet["a"])],
-    )
+    return _login(f"ent-admin-{TAG}@example.com", "superadmin", [])[0]
 
 
 @needs_db
@@ -497,54 +482,139 @@ def test_search_finds_a_path_by_fragment(admin):
 # ---------------------------------------------------------------------------
 # scoping
 # ---------------------------------------------------------------------------
+#
+# visible_servers is the single input that decides what a caller may count,
+# so it is what these patch. Going through a real scoped login instead would
+# make each test depend on the permission model as well as on the
+# aggregation, and when it failed -- which it did -- there would be no way to
+# tell which of the two was wrong. The permission model has its own tests and
+# its own test below; this is about the aggregate.
+
+
+@pytest.fixture
+def only_server_a(monkeypatch, fleet):
+    """Every entity query sees server A and has never heard of server B."""
+    monkeypatch.setattr(
+        "app.api.entities.visible_servers",
+        lambda user, resource, verb="read": [fleet["a"]],
+    )
+    return fleet
 
 
 @needs_db
-def test_counts_are_computed_over_what_the_caller_can_see(half_blind, fleet):
+def test_counts_are_computed_inside_the_scope(admin, only_server_a, fleet):
     """
     The leak this guards against is arithmetic, not disclosure of a row.
 
-    If the aggregate were computed fleet-wide and the server list filtered
-    afterwards, this user would see one server named and a count of two --
-    which tells them an address they can see also reached a host they
-    cannot. The count has to be wrong for them, in the sense of being right
-    about their own fleet.
+    If the aggregate were computed fleet-wide and only the server list
+    filtered afterwards, this caller would see one server named and a count
+    of two -- which tells them an address they can see also reached a host
+    they cannot. Every number has to be computed over their fleet, not
+    trimmed to it.
     """
-    r = half_blind.get("/api/v1/entity",
-                       params={"entity_type": "ip", "value": IP})
+    r = admin.get("/api/v1/entity", params={"entity_type": "ip", "value": IP})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["server_count"] == 1
     assert body["event_count"] == 1
-    assert [s["hostname"] for s in body["servers"]] == [f"ent-a-{TAG}"]
+    assert [x["hostname"] for x in body["servers"]] == [f"ent-a-{TAG}"]
+    # The per-role breakdown is a second aggregate over the same rows and
+    # would leak the same way if it were scoped separately or not at all.
+    assert {x["event_type"] for x in body["roles"]} == {"auth_failure"}
 
 
 @needs_db
-def test_a_value_only_on_an_invisible_server_is_a_404(half_blind):
+def test_a_value_only_on_an_out_of_scope_server_is_a_404(admin, only_server_a):
     """
-    The hash is on both hosts, so it is visible. The file_created event that
-    carries it on server B is not -- and asking about a value that exists
-    only out of scope must look identical to asking about one that does not
-    exist at all.
+    Asking about a value that exists only outside the caller's fleet must be
+    indistinguishable from asking about one that does not exist. An empty
+    body with a 200 would confirm it exists somewhere.
     """
-    from app.db import one
-
-    # Something that exists only on the server this user cannot see.
-    row = one(
-        "SELECT value FROM event_entities"
-        " WHERE entity_type='path' AND value='/var/www/x'")
-    assert row, "fixture did not create the server-B path"
-
-    r = half_blind.get("/api/v1/entity",
-                       params={"entity_type": "path", "value": "/var/www/x"})
+    r = admin.get("/api/v1/entity",
+                  params={"entity_type": "path", "value": "/var/www/x"})
     assert r.status_code == 404
 
 
 @needs_db
-def test_search_does_not_leak_values_from_invisible_servers(half_blind):
-    r = half_blind.get("/api/v1/entities", params={"q": "/var/www/x"})
+def test_search_does_not_leak_values_from_out_of_scope_servers(
+    admin, only_server_a
+):
+    r = admin.get("/api/v1/entities", params={"q": "/var/www/x"})
     assert r.status_code == 200, r.text
     assert r.json()["matches"] == []
+
+
+@needs_db
+def test_sightings_are_scoped(admin, only_server_a):
+    """
+    The indicator belongs to an incident on server A and reappeared on
+    server B. A caller who cannot see B has nothing to be told.
+    """
+    r = admin.get("/api/v1/indicator-sightings")
+    assert r.status_code == 200, r.text
+    assert [x for x in r.json()["sightings"] if x["value"] == HASH] == []
+
+
+# ---------------------------------------------------------------------------
+# what a server-scoped member can actually reach
+# ---------------------------------------------------------------------------
+
+
+@needs_db
+def test_a_member_with_only_scoped_grants_is_refused_the_fleet_wide_lists(
+    fleet,
+):
+    """
+    Not a test of this phase. It records an answer I needed and could not
+    get by reading the SQL, and it is worth keeping because the behaviour is
+    surprising and nothing else asserts it.
+
+    has_permission is asked the fleet-wide question by every list endpoint,
+    including the two added here, because none of them takes a server in its
+    path. A grant scoped to one server does not satisfy that question:
+    `up.server_id = p_server` with p_server NULL is NULL, not true, and 003
+    calls that fall-through intentional.
+
+    The consequence is that a member holding only scoped grants can reach no
+    list endpoint at all -- not /events, not /incidents, not /entity -- even
+    though visible_server_ids would happily return their subset. Whichever
+    way that should be resolved, it is a property of the permission model and
+    not of this phase, so it is pinned rather than changed.
+    """
+    client, user_id = _login(
+        f"ent-scoped-{TAG}@example.com", "member",
+        [("incidents", "read", fleet["a"]), ("servers", "read", fleet["a"])],
+    )
+
+    from app.db import query
+
+    visible = {
+        str(r["server_id"])
+        for r in query(
+            "SELECT server_id FROM visible_server_ids(%s, %s, %s)",
+            (user_id, "incidents", "read"),
+        )
+    }
+    assert visible == {fleet["a"]}, (
+        "visible_server_ids no longer scopes to the granted server; "
+        f"got {sorted(visible)}"
+    )
+
+    # ...and yet every fleet-wide list is closed to them.
+    for path, params in (
+        ("/api/v1/entity", {"entity_type": "ip", "value": IP}),
+        ("/api/v1/entities", {"q": "/tmp"}),
+        ("/api/v1/indicator-sightings", {}),
+        ("/api/v1/events", {}),
+    ):
+        r = client.get(path, params=params)
+        assert r.status_code == 403, (
+            f"{path} returned {r.status_code}, so a scoped-only member can "
+            "now reach a fleet-wide list. If that was deliberate, every "
+            "aggregate it returns has to be re-checked against "
+            "visible_servers, and this test should become the opposite "
+            "assertion."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -582,14 +652,3 @@ def test_an_indicator_does_not_sight_itself(admin, fleet):
     r = admin.get("/api/v1/indicator-sightings")
     mine = [s for s in r.json()["sightings"] if s["value"] == HASH][0]
     assert f"ent-a-{TAG}" not in mine["hostnames"]
-
-
-@needs_db
-def test_sightings_respect_scope(half_blind):
-    """
-    This user can see the incident the indicator came from, but not the host
-    it reappeared on -- so for them there is nothing to report.
-    """
-    r = half_blind.get("/api/v1/indicator-sightings")
-    assert r.status_code == 200, r.text
-    assert [s for s in r.json()["sightings"] if s["value"] == HASH] == []
