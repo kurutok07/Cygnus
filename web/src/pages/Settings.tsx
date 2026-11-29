@@ -229,6 +229,221 @@ interface Usage {
  * actionable; "38 of them were rate_limit" says to slow the worker down or
  * configure a second provider, and "12 were auth" says the key is wrong.
  */
+// ---------------------------------------------------------------------------
+// enrolment tokens
+// ---------------------------------------------------------------------------
+
+interface EnrollToken {
+  id: string;
+  label: string;
+  max_uses: number;
+  use_count: number;
+  created_at: string;
+  expires_at: string;
+  used_at: string | null;
+  created_by: string | null;
+  expired: boolean;
+  exhausted: boolean;
+}
+
+function EnrollmentCard() {
+  const { data, reload } = useApi<{ tokens: EnrollToken[] }>("/enrollment-tokens");
+  const [minting, setMinting] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [form, setForm] = useState({ label: "", max_uses: "1", ttl_hours: "2" });
+
+  // The plaintext token, held only until the operator dismisses it. The
+  // server cannot show it again -- it stores a hash -- so this is the one
+  // moment it exists anywhere outside their clipboard.
+  const [fresh, setFresh] = useState<{ token: string; label: string } | null>(null);
+
+  const command =
+    fresh &&
+    `cygnus-enroll --endpoint ${window.location.origin} --hosts hosts.txt`;
+
+  async function mint() {
+    setBusy("mint"); setErr(null);
+    try {
+      const r: any = await api("/enrollment-tokens", {
+        method: "POST",
+        body: JSON.stringify({
+          label: form.label,
+          max_uses: Number(form.max_uses),
+          ttl_hours: Number(form.ttl_hours),
+        }),
+      });
+      setFresh({ token: r.token, label: r.label });
+      setMinting(false);
+      setForm({ label: "", max_uses: "1", ttl_hours: "2" });
+      reload();
+    } catch (e: any) {
+      setErr(
+        typeof e?.body?.detail === "string"
+          ? e.body.detail
+          : "Could not mint a token."
+      );
+    } finally { setBusy(null); }
+  }
+
+  async function revoke(id: string) {
+    setBusy(id); setErr(null);
+    try { await api(`/enrollment-tokens/${id}/revoke`, { method: "POST" }); reload(); }
+    catch (e: any) { setErr("Could not revoke that token."); }
+    finally { setBusy(null); }
+  }
+
+  function state(t: EnrollToken) {
+    if (t.exhausted) return <span className="pill neutral">used up</span>;
+    if (t.expired) return <span className="pill neutral">expired</span>;
+    return <span className="pill ok">active</span>;
+  }
+
+  return (
+    <div className="card" style={{ marginBottom: 18 }}>
+      <div className="row" style={{ marginBottom: 10 }}>
+        <div className="label">Enrolment tokens</div>
+        <span className="spacer" />
+        {!minting && !fresh && (
+          <button onClick={() => setMinting(true)}>Mint token</button>
+        )}
+      </div>
+
+      {err && <div className="notice bad" style={{ marginBottom: 12 }}>{err}</div>}
+
+      {/* Shown once. There is no way back to it: only the hash is stored. */}
+      {fresh && (
+        <div className="notice" style={{ marginBottom: 14 }}>
+          <strong>Copy this now — it is not shown again.</strong>
+          <div className="dim" style={{ marginTop: 4 }}>
+            Only a hash of it is stored, so it cannot be recovered. Anyone
+            holding it can add a server to this fleet until it expires or is
+            used up. If you lose it, mint another.
+          </div>
+          <div
+            className="mono"
+            style={{
+              marginTop: 10, padding: "8px 10px", borderRadius: 6,
+              background: "rgba(0,0,0,0.25)", wordBreak: "break-all",
+            }}
+          >
+            {fresh.token}
+          </div>
+          <div className="row" style={{ marginTop: 10, gap: 8 }}>
+            <button
+              onClick={() => {
+                navigator.clipboard?.writeText(fresh.token);
+                setCopied(true);
+                setTimeout(() => setCopied(false), 2000);
+              }}
+            >
+              {copied ? "Copied" : "Copy token"}
+            </button>
+            <button onClick={() => { setFresh(null); setCopied(false); }}>
+              Done
+            </button>
+          </div>
+          <div className="dim" style={{ marginTop: 12, fontSize: 12 }}>
+            Then, from your own machine — not the control plane — with the
+            token on stdin so it never reaches <code>ps</code>:
+          </div>
+          <div
+            className="mono faint"
+            style={{ marginTop: 6, fontSize: 12, wordBreak: "break-all" }}
+          >
+            {command}
+          </div>
+        </div>
+      )}
+
+      {minting && (
+        <div style={{ marginBottom: 14 }}>
+          <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+            <label>
+              <div className="faint" style={{ fontSize: 11 }}>LABEL</div>
+              <input
+                value={form.label}
+                placeholder="e.g. web tier, Nov batch"
+                onChange={(e) => setForm({ ...form, label: e.target.value })}
+              />
+            </label>
+            <label>
+              <div className="faint" style={{ fontSize: 11 }}>SERVERS</div>
+              <input
+                type="number" min={1} max={500} style={{ width: 90 }}
+                value={form.max_uses}
+                onChange={(e) => setForm({ ...form, max_uses: e.target.value })}
+              />
+            </label>
+            <label>
+              <div className="faint" style={{ fontSize: 11 }}>VALID FOR (HOURS)</div>
+              <input
+                type="number" min={1} max={168} style={{ width: 90 }}
+                value={form.ttl_hours}
+                onChange={(e) => setForm({ ...form, ttl_hours: e.target.value })}
+              />
+            </label>
+          </div>
+          <div className="dim" style={{ marginTop: 8, fontSize: 12 }}>
+            One token can enrol several servers, which is how a batch install
+            works. Keep both numbers near what you actually need: they are the
+            whole limit on what a leaked token can do.
+          </div>
+          <div className="row" style={{ marginTop: 10, gap: 8 }}>
+            <button onClick={mint} disabled={busy === "mint" || !form.label.trim()}>
+              {busy === "mint" ? "Minting…" : "Mint"}
+            </button>
+            <button onClick={() => { setMinting(false); setErr(null); }}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {data?.tokens?.length ? (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Label</th><th>Used</th><th>Expires</th>
+                <th>Created by</th><th>State</th><th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.tokens.map((t) => (
+                <tr key={t.id}>
+                  <td>{t.label || <span className="faint">—</span>}</td>
+                  <td className="mono faint">{t.use_count} / {t.max_uses}</td>
+                  <td><Since iso={t.expires_at} /></td>
+                  <td className="dim">{t.created_by || "—"}</td>
+                  <td>{state(t)}</td>
+                  <td className="right nowrap">
+                    {!t.expired && !t.exhausted && (
+                      <button onClick={() => revoke(t.id)} disabled={busy === t.id}>
+                        Revoke
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="empty">
+          <p>No enrolment tokens yet.</p>
+          <p className="dim" style={{ fontSize: 12 }}>
+            Mint one to add servers, then run <code>cygnus-enroll</code> from
+            your own machine.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
 function UsageCard() {
   const { data } = useApi<Usage>("/analysis/usage?days=30");
   if (!data) return null;
@@ -354,6 +569,8 @@ export function Settings() {
           </div>
         </div>
       </div>
+
+      {me?.role === "superadmin" && <EnrollmentCard />}
 
       <div className="card" style={{ marginBottom: 18 }}>
         <div className="row" style={{ marginBottom: 10 }}>

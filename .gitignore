@@ -37,6 +37,10 @@ venv/
 # Node
 # ---------------------------------------------------------------------------
 web/node_modules/
+# Build output. CI compiles this into the release bundle at
+# offline/web-dist; a copy committed from someone's laptop would be a second
+# answer to "what is the dashboard", stale the moment it was added.
+web/dist/
 
 # ---------------------------------------------------------------------------
 # Local agent / database artefacts

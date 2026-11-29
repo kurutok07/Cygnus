@@ -109,7 +109,15 @@ jobs:
         working-directory: web
         run: npm ci
 
-      # vite build runs tsc, so this is where a type error surfaces.
+      # vite build does NOT typecheck -- it transpiles with esbuild and drops
+      # the types. Verified by adding a deliberate type error and watching
+      # the build pass. So tsc runs separately, and runs FIRST: a type error
+      # is the failure worth seeing, and a build that succeeds anyway would
+      # bury it.
+      - name: Typecheck
+        working-directory: web
+        run: npm run typecheck
+
       - name: Build
         working-directory: web
         run: npm run build
