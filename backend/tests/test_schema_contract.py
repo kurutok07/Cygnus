@@ -6,7 +6,7 @@ This replays recorded agent output against the canonical models. When someone
 adds a field to the schema and forgets the agent, this is what says so.
 
 Refresh the fixture with:
-    python3 agent/siaga_agent.py collect --state-db /tmp/x.db \
+    python3 agent/cygnus_agent.py collect --state-db /tmp/x.db \
       > backend/tests/fixtures/collection.json
 """
 from __future__ import annotations

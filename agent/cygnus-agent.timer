@@ -1,5 +1,5 @@
 [Unit]
-Description=Run the Siaga collector every 10 minutes
+Description=Run the Cygnus collector every 10 minutes
 
 [Timer]
 OnBootSec=2min

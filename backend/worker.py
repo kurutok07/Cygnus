@@ -15,8 +15,9 @@ sys.path.insert(0, os.path.dirname(__file__))
 from app.analyzer.engine import analyse_pending  # noqa: E402
 from app.audit_export import seal_pending  # noqa: E402
 from app.triage.engine import run_all  # noqa: E402
+from app.config import env  # noqa: E402
 
-INTERVAL = int(os.environ.get("SIAGA_TRIAGE_INTERVAL", "60"))
+INTERVAL = int(env("TRIAGE_INTERVAL", "60"))
 
 
 def main() -> None:

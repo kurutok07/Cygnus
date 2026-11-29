@@ -20,9 +20,11 @@ import secrets
 
 import pytest
 
-DB_URL = os.environ.get("SIAGA_TEST_DATABASE_URL")
+DB_URL = os.environ.get("CYGNUS_TEST_DATABASE_URL") or os.environ.get(
+    "SIAGA_TEST_DATABASE_URL"
+)
 pytestmark = pytest.mark.skipif(
-    not DB_URL, reason="SIAGA_TEST_DATABASE_URL not set"
+    not DB_URL, reason="CYGNUS_TEST_DATABASE_URL not set"
 )
 
 if DB_URL:

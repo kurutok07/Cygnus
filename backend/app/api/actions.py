@@ -17,7 +17,7 @@ THE GATES, IN THE ORDER THEY APPLY
  2. Creating a job re-validates the action and its parameters against
     actions/registry.py, which lives in code precisely so it cannot be
     INSERTed into.
- 3. Destructive actions need SIAGA_ENABLE_DESTRUCTIVE on the control plane.
+ 3. Destructive actions need CYGNUS_ENABLE_DESTRUCTIVE on the control plane.
     Off by default. An operator turns this on deliberately, once.
  4. Approval needs action_jobs:approve_investigative or
     :approve_destructive, scoped to that server.
@@ -44,32 +44,32 @@ a parameter from which one could be assembled. tests/test_action_registry.py
 asserts this and is the thing that keeps it true.
 """
 from __future__ import annotations
+from ..config import env
 
 import hashlib
 import hmac
 import json
-import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .. import audit
 from ..actions.registry import REGISTRY, validate
 from ..crypto import decrypt
 from ..db import conn, one, query
-from .deps import client_ip, current_user, require, visible_servers
+from .deps import agent_identity, client_ip, current_user, require, visible_servers
 
 router = APIRouter(prefix="/api/v1", tags=["actions"])
 
 # How long an approved job stays collectable. Short on purpose: an approval is
 # a decision about a server's state at a moment, and that state moves.
-JOB_TTL_MINUTES = int(os.environ.get("SIAGA_JOB_TTL_MINUTES", "15"))
+JOB_TTL_MINUTES = int(env("JOB_TTL_MINUTES", "15"))
 
 # Bytes of result an agent may report. Results come from a machine that may be
 # hostile, so this is a cap on what one can put in the database.
-MAX_RESULT_BYTES = int(os.environ.get("SIAGA_MAX_RESULT_BYTES", str(256 * 1024)))
+MAX_RESULT_BYTES = int(env("MAX_RESULT_BYTES", str(256 * 1024)))
 
 
 def destructive_enabled() -> bool:
@@ -79,7 +79,7 @@ def destructive_enabled() -> bool:
     Read at call time rather than import time so flipping it needs a restart
     of nothing and can be verified from a live console.
     """
-    return os.environ.get("SIAGA_ENABLE_DESTRUCTIVE", "").strip().lower() in (
+    return (env("ENABLE_DESTRUCTIVE", "") or "").strip().lower() in (
         "1", "true", "yes", "on"
     )
 
@@ -205,10 +205,10 @@ def create_job(
                 "code": "destructive_disabled",
                 "message": (
                     "Destructive actions are switched off on this control "
-                    "plane. Set SIAGA_ENABLE_DESTRUCTIVE=true and restart the "
+                    "plane. Set CYGNUS_ENABLE_DESTRUCTIVE=true and restart the "
                     "api container to allow them — and note the monitored "
                     "server must opt in separately in "
-                    "/etc/siaga/executor.conf."
+                    "/etc/cygnus/executor.conf."
                 ),
             },
         )
@@ -451,8 +451,7 @@ async def _agent_request(
 @router.post("/jobs/pull")
 async def pull_jobs(
     request: Request,
-    x_siaga_server: str | None = Header(default=None),
-    x_siaga_signature: str | None = Header(default=None),
+    identity: tuple[str | None, str | None] = Depends(agent_identity),
 ) -> dict:
     """
     Hand an agent the jobs approved for it.
@@ -461,8 +460,8 @@ async def pull_jobs(
     an expiry, so the agent can refuse a replayed or stale job on its own
     rather than trusting that whatever handed it over was honest.
     """
-    await _agent_request(request, x_siaga_server, x_siaga_signature)
-    server_id = x_siaga_server
+    server_id, signature = identity
+    await _agent_request(request, server_id, signature)
 
     # Expire anything that sat too long before anyone collected it.
     with conn() as c:
@@ -513,8 +512,7 @@ async def pull_jobs(
 async def report_result(
     job_id: str,
     request: Request,
-    x_siaga_server: str | None = Header(default=None),
-    x_siaga_signature: str | None = Header(default=None),
+    identity: tuple[str | None, str | None] = Depends(agent_identity),
 ) -> dict:
     """
     Record what happened.
@@ -523,12 +521,13 @@ async def report_result(
     and stored as opaque JSON. Nothing here is interpolated anywhere, and the
     dashboard escapes it on render like every other agent-authored string.
     """
-    body = await _agent_request(request, x_siaga_server, x_siaga_signature)
+    server_id, signature = identity
+    body = await _agent_request(request, server_id, signature)
 
     job = one("SELECT * FROM action_jobs WHERE id = %s", (job_id,))
     if not job:
         raise HTTPException(status_code=404, detail="not found")
-    if str(job["server_id"]) != x_siaga_server:
+    if str(job["server_id"]) != server_id:
         # An agent may only report on its own jobs.
         raise HTTPException(status_code=403, detail="that job is not yours")
     if job["status"] in ("succeeded", "failed", "expired", "cancelled"):

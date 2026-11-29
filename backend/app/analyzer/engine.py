@@ -6,9 +6,9 @@ the model cannot change it: a hijacked analyzer alters the prose, not the
 severity.
 """
 from __future__ import annotations
+from ..config import env
 
 import json
-import os
 
 from .. import audit
 from ..actions.registry import REGISTRY, validate
@@ -235,7 +235,7 @@ PERMANENT_FAILURES = ("auth", "refused")
 # minute forever — and with up to `limit` incidents per pass and three HTTP
 # attempts inside each call, a misconfigured provider means several hundred
 # rejected requests an hour against a metered account.
-RETRY_AFTER_MINUTES = int(os.environ.get("SIAGA_ANALYSIS_RETRY_MINUTES", "10"))
+RETRY_AFTER_MINUTES = int(env("ANALYSIS_RETRY_MINUTES", "10"))
 
 
 def analyse_pending(limit: int = 5) -> list[dict]:

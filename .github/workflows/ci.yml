@@ -1,15 +1,19 @@
 # Tests on every push and pull request.
 #
-# This runs on Linux, which is the point. Eight tests cannot run on the
-# Windows laptop this is developed on:
+# This runs on Linux with a database, and both halves of that matter.
 #
-#   test_executor.py              imports the agent executor, which does
-#                                 `import pwd` — a Unix-only stdlib module
-#   test_webshell_detection.py    globs POSIX webroot layouts such as
-#   (7 tests)                     /home/*/public_html and creates symlinks
+# LINUX, because eight tests cannot run on the Windows laptop this is
+# developed on and have never executed there:
 #
-# So CI is not a formality here; it is the only place the agent-side tests
-# execute at all.
+#   test_executor.py            imports the agent executor, which does
+#                               `import pwd` -- Unix-only stdlib
+#   test_webshell_detection.py  globs POSIX webroot layouts such as
+#   (7 tests)                   /home/*/public_html, and creates symlinks
+#
+# A DATABASE, because eight more test modules skip themselves without one --
+# which is most of the API, RBAC, action-job, audit-durability and
+# incident-lifecycle coverage. On a laptop that is unavoidable. Here it is one
+# service block, so there is no reason for CI to run the same thin subset.
 name: ci
 
 on:
@@ -24,6 +28,28 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cygnus
+          POSTGRES_PASSWORD: cygnus
+          POSTGRES_DB: cygnus_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U cygnus"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      CYGNUS_TEST_DATABASE_URL: postgresql://cygnus:cygnus@localhost:5432/cygnus_test
+      CYGNUS_DATABASE_URL: postgresql://cygnus:cygnus@localhost:5432/cygnus_test
+      # Not a secret: a throwaway key for a database that exists only for the
+      # length of this job. The real one never leaves the control plane.
+      CYGNUS_SECRET_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
     steps:
       - uses: actions/checkout@v4
 
@@ -37,25 +63,30 @@ jobs:
         working-directory: backend
         run: pip install -r requirements.txt
 
+      - name: Apply migrations
+        working-directory: backend
+        run: python scripts/migrate.py
+
       - name: Run tests
         working-directory: backend
-        run: pytest -q --junitxml=../test-results.xml
+        run: pytest -q -rs --junitxml=../test-results.xml
 
-      # The false-positive suite reads real host recordings that are not in
-      # this repo (see .gitignore), so it skips here. Printed rather than
-      # left silent: a green CI run that skipped the tests which pin the
-      # detection thresholds is not the same as a green run that passed them.
-      - name: Report what was skipped
+      # What remains skipped is the false-positive suite, which reads real
+      # host recordings that are deliberately not in this repo. Printed rather
+      # than left silent: a green run that skipped the tests pinning the
+      # detection thresholds is not a green run that passed them.
+      - name: Note what stayed skipped
         if: always()
         working-directory: backend
         run: |
-          echo "### Skipped tests" >> "$GITHUB_STEP_SUMMARY"
-          pytest -q -rs --collect-only >/dev/null 2>&1 || true
-          pytest -rs -q 2>&1 | sed -n '/SKIPPED/p' | sort -u \
-            >> "$GITHUB_STEP_SUMMARY" || true
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Commit sanitised fixtures to make the false-positive suite run here." \
-            >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Skipped"
+            echo
+            pytest -rs -q 2>&1 | grep SKIPPED | sort -u || echo "nothing skipped"
+            echo
+            echo "The false-positive suite reads host recordings that are not"
+            echo "committed. Add sanitised fixtures to make it run here."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: always()

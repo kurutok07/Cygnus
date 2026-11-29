@@ -19,8 +19,10 @@ import secrets
 
 import pytest
 
-DB_URL = os.environ.get("SIAGA_TEST_DATABASE_URL")
-pytestmark = pytest.mark.skipif(not DB_URL, reason="SIAGA_TEST_DATABASE_URL not set")
+DB_URL = os.environ.get("CYGNUS_TEST_DATABASE_URL") or os.environ.get(
+    "SIAGA_TEST_DATABASE_URL"
+)
+pytestmark = pytest.mark.skipif(not DB_URL, reason="CYGNUS_TEST_DATABASE_URL not set")
 
 if DB_URL:
     os.environ["SIAGA_DATABASE_URL"] = DB_URL
@@ -110,8 +112,15 @@ def env():
     }
 
 
-def _agent_post(env, path, body):
-    """Sign like the executor does."""
+def _agent_post(env, path, body, prefix="siaga"):
+    """
+    Sign like the executor does.
+
+    `prefix` picks the header spelling. The default is the OLD one, which is
+    deliberate: every existing test in this file therefore exercises the
+    backward-compatibility path that a part-migrated fleet depends on, rather
+    than only the spelling a current agent sends.
+    """
     from fastapi.testclient import TestClient
     from app.main import app
 
@@ -121,8 +130,8 @@ def _agent_post(env, path, body):
     agent = TestClient(_WithClientIP(app), base_url="https://testserver")
     return agent.post(path, content=payload, headers={
         "content-type": "application/json",
-        "x-siaga-server": env["server_id"],
-        "x-siaga-signature": sig,
+        f"x-{prefix}-server": env["server_id"],
+        f"x-{prefix}-signature": sig,
     })
 
 
@@ -516,3 +525,45 @@ def test_an_approval_that_sat_too_long_expires(env):
     assert job_id not in [j["job"]["job_id"] for j in pulled.json()["jobs"]]
     assert one("SELECT status FROM action_jobs WHERE id = %s",
                (job_id,))["status"] == "expired"
+
+
+# ---------------------------------------------------------------------------
+# both header spellings, end to end
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("prefix", ["siaga", "cygnus"])
+def test_an_agent_can_pull_jobs_under_either_header_spelling(env, prefix):
+    """
+    A fleet does not convert in the same second. Until every host has run
+    `cygnus_agent.py migrate`, some send x-siaga-* and some send x-cygnus-*,
+    and refusing either locks out hosts the migration has not reached --
+    including the ones whose migration failed and so need to keep reporting
+    most of all.
+
+    Safe to accept both because the header name is not a credential: the HMAC
+    below is, and it is computed with this server's own secret. The name only
+    says which secret to verify against.
+    """
+    job_id = _propose(env).json()["id"]
+    env["client"].post(f"/api/v1/jobs/{job_id}/approve")
+
+    pulled = _agent_post(env, "/api/v1/jobs/pull",
+                         {"server_id": env["server_id"]}, prefix=prefix)
+
+    assert pulled.status_code == 200, pulled.text
+    assert any(j["id"] == job_id for j in pulled.json()["jobs"])
+
+
+def test_an_unsigned_request_is_refused_whatever_the_header_spelling(env):
+    """Accepting two names must not mean accepting an unsigned body."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    agent = TestClient(_WithClientIP(app), base_url="https://testserver")
+    for prefix in ("siaga", "cygnus"):
+        r = agent.post("/api/v1/jobs/pull", content=b"{}", headers={
+            "content-type": "application/json",
+            f"x-{prefix}-server": env["server_id"],
+        })
+        assert r.status_code == 401, f"{prefix}: {r.status_code}"

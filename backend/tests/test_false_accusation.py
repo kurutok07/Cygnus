@@ -61,12 +61,12 @@ from app.analyzer.redact import Redactor
 from app.triage import detector_fault
 from app.triage.rules import in_system_bin_dir, triage
 
-AGENT = os.path.join(os.path.dirname(__file__), "..", "..", "agent", "siaga_agent.py")
+AGENT = os.path.join(os.path.dirname(__file__), "..", "..", "agent", "cygnus_agent.py")
 
 
 @pytest.fixture(scope="module")
 def agent():
-    spec = importlib.util.spec_from_file_location("siaga_agent", os.path.abspath(AGENT))
+    spec = importlib.util.spec_from_file_location("cygnus_agent", os.path.abspath(AGENT))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

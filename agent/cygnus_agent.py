@@ -27,7 +27,7 @@ is invoked separately. They are deliberately not in this file.
 Usage:
     siaga_agent.py enroll --endpoint URL --token TOKEN
     siaga_agent.py run
-    siaga_agent.py collect --dry-run     # print what would be sent, send nothing
+    cygnus_agent.py collect --dry-run     # print what would be sent, send nothing
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -55,9 +56,23 @@ from glob import glob
 AGENT_VERSION = "0.4.2"
 SCHEMA_VERSION = 1
 
-CONFIG_PATH = os.environ.get("SIAGA_CONFIG", "/etc/siaga/agent.conf")
-STATE_DIR = os.environ.get("SIAGA_STATE_DIR", "/var/lib/siaga")
+# Where this agent lives. CYGNUS_* wins; SIAGA_* is still read so a host
+# part-way through `migrate` does not lose its config because a unit file was
+# replaced before the environment was.
+CONFIG_PATH = os.environ.get("CYGNUS_CONFIG") or os.environ.get(
+    "SIAGA_CONFIG", "/etc/cygnus/agent.conf"
+)
+STATE_DIR = os.environ.get("CYGNUS_STATE_DIR") or os.environ.get(
+    "SIAGA_STATE_DIR", "/var/lib/cygnus"
+)
 STATE_DB = os.path.join(STATE_DIR, "state.db")
+
+# The install this one replaces. Read only by `migrate`, which is the one
+# command allowed to look outside the paths above.
+LEGACY_CONFIG_DIR = "/etc/siaga"
+LEGACY_STATE_DIR = "/var/lib/siaga"
+LEGACY_UNITS = ("siaga-agent", "siaga-executor")
+LEGACY_CRON = ("/etc/cron.d/siaga-agent", "/etc/cron.d/siaga-executor")
 
 MAX_EVENTS_PER_COLLECTION = 500
 MAX_HASH_BYTES = 32 * 1024 * 1024      # don't hash a 4GB file
@@ -264,7 +279,21 @@ AUDIT_LOG_PATHS = ("/var/log/audit/audit.log",)
 
 # The rule's key, so we read only our own records and ignore whatever else
 # the box is auditing — someone else's file watches are not ours to ship.
-AUDIT_KEY = "siaga_exec"
+#
+# BOTH KEYS, AND THIS IS NOT COSMETIC
+#
+# The rule lives in /etc/audit/rules.d and is loaded into the kernel by
+# enable-auditd.sh, which is a separate privileged step on purpose. So a host
+# that upgrades to this agent still has the OLD rule loaded, emitting
+# key="siaga_exec", until someone re-runs that script and reloads the rules.
+#
+# If this only matched the new key, exec collection on every upgraded host
+# would silently drop to zero and the agent would report
+# exec_monitor=idle:no_matching_records — indistinguishable from "auditd was
+# never set up here". A fleet-wide blind spot that looks like a
+# configuration gap nobody introduced.
+AUDIT_KEYS = ("cygnus_exec", "siaga_exec")
+AUDIT_KEY = AUDIT_KEYS[0]   # what enable-auditd.sh installs now
 
 # Bytes of audit log to read per collection. On a busy box this log grows
 # fast, and an agent that was down for a day must not try to parse a week of
@@ -376,7 +405,7 @@ def _join_execve_args(fields: dict[str, str]) -> str:
     return " ".join(plain[i] for i in sorted(plain))
 
 
-def parse_audit_execs(lines, want_key: str = AUDIT_KEY, limit: int = MAX_AUDIT_RECORDS):
+def parse_audit_execs(lines, want_key=AUDIT_KEYS, limit: int = MAX_AUDIT_RECORDS):
     """
     Turn audit log lines into one dict per execve.
 
@@ -396,8 +425,12 @@ def parse_audit_execs(lines, want_key: str = AUDIT_KEY, limit: int = MAX_AUDIT_R
     def finish(rec):
         if not rec.get("_syscall"):
             return None
-        if want_key and rec.get("key") != want_key:
-            return None
+        # want_key takes a string or a tuple of them; a bare string is still
+        # accepted so a caller pinning one key keeps working.
+        if want_key:
+            keys = (want_key,) if isinstance(want_key, str) else tuple(want_key)
+            if rec.get("key") not in keys:
+                return None
         if rec.get("success") == "no":
             return None
         return {
@@ -2413,12 +2446,20 @@ def post_json(cfg: Config, path: str, body: dict, secret: str | None) -> dict:
     payload = json.dumps(body, separators=(",", ":"), sort_keys=True).encode()
     req = urllib.request.Request(
         cfg.endpoint + path, data=payload, method="POST",
-        headers={"content-type": "application/json", "user-agent": f"siaga-agent/{AGENT_VERSION}"},
+        headers={
+            "content-type": "application/json",
+            "user-agent": f"cygnus-agent/{AGENT_VERSION}",
+        },
     )
     if secret and cfg.server_id:
         sig = hmac.new(bytes.fromhex(secret), payload, hashlib.sha256).hexdigest()
-        req.add_header("x-siaga-server", cfg.server_id)
-        req.add_header("x-siaga-signature", sig)
+        # The control plane reads x-cygnus-* in preference and still accepts
+        # x-siaga-* from hosts that have not migrated. Only the new spelling
+        # is sent: the header names are not a credential -- authentication is
+        # the HMAC below, computed with this server's own secret -- so there
+        # is nothing to gain from sending both.
+        req.add_header("x-cygnus-server", cfg.server_id)
+        req.add_header("x-cygnus-signature", sig)
 
     ctx = ssl_context(cfg)
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT, context=ctx) as resp:
@@ -2555,6 +2596,222 @@ def handle_directives(cfg: Config, resp: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# migration from the siaga-era install
+# ---------------------------------------------------------------------------
+#
+# WHY THIS EXISTS RATHER THAN uninstall.sh FOLLOWED BY install.sh
+#
+# uninstall.sh ends with `rm -rf /opt/siaga /etc/siaga /var/lib/siaga`. That
+# deletes agent.conf, which holds this server's id and its HMAC secret, and
+# state.db, which holds everything the agent has learned here. A reinstall
+# therefore enrols afresh, and the consequences are not cosmetic:
+#
+#   * a new server_id, so the host appears twice in the dashboard and its
+#     incident history detaches from the machine it belongs to
+#   * the observation window restarts, so nothing is scored for
+#     CYGNUS_OBSERVATION_HOURS -- 48 by default -- across every host at once
+#   * the baseline is rebuilt from a blank slate, which on a host that is
+#     ALREADY compromised records the attacker's processes, ports and cron
+#     entries as normal, permanently. triage() and collect_webroot_files
+#     both warn about exactly this in their docstrings
+#   * the webroot inventory resets, so the next sweep sees every existing
+#     file as new -- including any webshell already sitting there, which is
+#     then absorbed as part of the new normal
+#   * unshipped collections in the outbox are destroyed
+#
+# So the credential, the executor's local opt-in and the learned state are
+# carried across, and nothing is removed until the migrated agent has proved
+# it can authenticate.
+
+
+def _systemd() -> bool:
+    return os.path.isdir("/run/systemd/system") and bool(_which("systemctl"))
+
+
+def _sysctl(*argv: str) -> int:
+    """systemctl, returning its exit code and never raising."""
+    try:
+        return subprocess.run(
+            ["systemctl", *argv], capture_output=True, timeout=30
+        ).returncode
+    except (OSError, subprocess.SubprocessError):
+        return 1
+
+
+def legacy_install_present() -> bool:
+    return os.path.isfile(os.path.join(LEGACY_CONFIG_DIR, "agent.conf"))
+
+
+def _copy_private(src: str, dst: str, mode: int = 0o600) -> bool:
+    """Copy a secret-bearing file, creating its directory 0700."""
+    if not os.path.isfile(src):
+        return False
+    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+    try:
+        os.chmod(os.path.dirname(dst), 0o700)
+    except OSError:
+        pass
+    shutil.copyfile(src, dst)
+    os.chmod(dst, mode)
+    return True
+
+
+def _copy_sqlite(src: str, dst: str) -> bool:
+    """
+    Copy the state database through sqlite3's own backup API.
+
+    Not shutil.copyfile: that is correct only for a quiescent database in
+    rollback journal mode. The backup API is correct whatever the journal
+    mode, so if a future version turns on WAL -- where the committed tail of
+    the database lives in a separate -wal file -- this does not silently
+    lose the most recent writes, which is to say the most recent evidence.
+    """
+    if not os.path.isfile(src):
+        return False
+    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+    source = sqlite3.connect(src)
+    target = sqlite3.connect(dst)
+    try:
+        with target:
+            source.backup(target)
+    finally:
+        source.close()
+        target.close()
+    os.chmod(dst, 0o600)
+    return True
+
+
+def cmd_migrate(args) -> int:
+    if os.geteuid() != 0:
+        log("run as root: this reads /etc/siaga and writes /etc/cygnus")
+        return 1
+
+    conf_dir = os.path.dirname(CONFIG_PATH)
+    legacy_conf = os.path.join(LEGACY_CONFIG_DIR, "agent.conf")
+
+    if not legacy_install_present():
+        log("nothing to migrate: " + legacy_conf + " does not exist")
+        return 2
+
+    # Idempotency guard. A second run must not overwrite a working config
+    # with a stale copy of the one it replaced.
+    if os.path.isfile(CONFIG_PATH):
+        log(CONFIG_PATH + " already exists - this host looks migrated already.")
+        log("Remove it deliberately if you really mean to redo this.")
+        return 2
+
+    plan = [
+        ("stop + disable " + " ".join(LEGACY_UNITS)) if _systemd()
+        else ("move aside " + " ".join(LEGACY_CRON)),
+        legacy_conf + " -> " + CONFIG_PATH + "   (server_id + HMAC secret)",
+        LEGACY_CONFIG_DIR + "/executor.conf -> " + conf_dir
+        + "/executor.conf   (the admin's destructive opt-in)",
+        LEGACY_CONFIG_DIR + "/ca.crt -> " + conf_dir + "/ca.crt",
+        LEGACY_STATE_DIR + "/state.db -> " + STATE_DB
+        + "   (baseline, inventory, outbox)",
+        LEGACY_STATE_DIR + "/quarantine -> " + STATE_DIR + "/quarantine",
+        "verify: authenticated /ping to the control plane",
+    ]
+    log("migration plan:")
+    for i, step in enumerate(plan, 1):
+        log("  " + str(i) + ". " + step)
+    if args.dry_run:
+        log("dry run: nothing changed")
+        return 0
+
+    # ---- 1. stop the old agent FIRST ------------------------------------
+    # Before copying state.db, so the file cannot be written while it is
+    # read, and so two agents never report for one server_id.
+    stopped = []
+    if _systemd():
+        for unit in LEGACY_UNITS:
+            if _sysctl("disable", "--now", unit + ".timer") == 0:
+                stopped.append(unit)
+        log("stopped: " + (", ".join(stopped) if stopped
+                           else "no legacy timers were active"))
+    else:
+        for path in LEGACY_CRON:
+            if os.path.exists(path):
+                os.rename(path, path + ".migrated")
+                stopped.append(path)
+        log("cron entries moved aside: " + str(len(stopped)))
+
+    def rollback(why: str) -> int:
+        log("FAILED: " + why)
+        log("rolling back - the old agent is being put back as it was")
+        for f in (CONFIG_PATH, os.path.join(conf_dir, "executor.conf")):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        if _systemd():
+            for unit in stopped:
+                _sysctl("enable", "--now", unit + ".timer")
+        else:
+            for path in stopped:
+                if os.path.exists(path + ".migrated"):
+                    os.rename(path + ".migrated", path)
+        log("rolled back. The siaga agent is running again; nothing was lost.")
+        return 1
+
+    # ---- 2. carry the identity and the learned state across -------------
+    try:
+        _copy_private(legacy_conf, CONFIG_PATH)
+        log("config:     " + CONFIG_PATH + "  (same server_id, no re-enrolment)")
+
+        # executor.conf is written once and never overwritten by an update,
+        # because it records what the administrator of THIS machine decided
+        # about destructive actions. Recreating it at the default would
+        # silently revert that decision.
+        if _copy_private(os.path.join(LEGACY_CONFIG_DIR, "executor.conf"),
+                         os.path.join(conf_dir, "executor.conf")):
+            log("executor:   carried over, allow_destructive exactly as set here")
+
+        if _copy_private(os.path.join(LEGACY_CONFIG_DIR, "ca.crt"),
+                         os.path.join(conf_dir, "ca.crt"), mode=0o644):
+            log("ca.crt:     carried over")
+
+        if _copy_sqlite(os.path.join(LEGACY_STATE_DIR, "state.db"), STATE_DB):
+            log("state:      " + STATE_DB
+                + "  (baseline intact, no new observation window)")
+        else:
+            log("state:      no legacy state.db found; this host observes afresh")
+
+        q_src = os.path.join(LEGACY_STATE_DIR, "quarantine")
+        if os.path.isdir(q_src) and os.listdir(q_src):
+            q_dst = os.path.join(STATE_DIR, "quarantine")
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            shutil.move(q_src, q_dst)
+            log("quarantine: moved to " + q_dst + " - evidence, not deleted")
+    except OSError as exc:
+        return rollback("could not copy: " + str(exc))
+
+    # ---- 3. prove it works before anything is torn down -----------------
+    cfg = Config()
+    if not cfg.server_id or not cfg.secret:
+        return rollback("the migrated config has no server_id or secret")
+    try:
+        resp = post_json(cfg, "/api/v1/ping", {}, cfg.secret)
+    except Exception as exc:          # noqa: BLE001 - any failure must roll back
+        return rollback("control plane rejected the migrated credential: " + str(exc))
+    if str(resp.get("server_id")) != str(cfg.server_id):
+        return rollback("ping answered for " + str(resp.get("server_id"))
+                        + ", not " + str(cfg.server_id))
+
+    log("verified:   control plane recognises " + str(cfg.server_id))
+    log("")
+    log("Migrated. The old install is disabled, not deleted:")
+    log("  " + LEGACY_CONFIG_DIR + "/ and " + LEGACY_STATE_DIR + "/ remain on disk")
+    log("  /opt/siaga/ still holds the previous agent")
+    log("Leave them for a week, then remove them yourself.")
+    log("")
+    log("One thing this command does NOT do. The auditd rule still carries the")
+    log("old key, which this agent also reads, so exec collection keeps working.")
+    log("Re-run enable-auditd.sh when convenient to move it to cygnus_exec.")
+    return 0
+
+
 def cmd_enroll(args) -> int:
     cfg = Config()
     cfg.cp.read_dict({"agent": {}}) if not cfg.cp.has_section("agent") else None
@@ -2589,7 +2846,7 @@ def cmd_enroll(args) -> int:
 def cmd_run(args) -> int:
     cfg = Config()
     if not cfg.server_id or not cfg.secret:
-        log("not enrolled; run 'siaga_agent.py enroll' first")
+        log("not enrolled; run 'cygnus_agent.py enroll' first")
         return 2
     state = State()
     collection = Collector(cfg, state).run()
@@ -2610,7 +2867,7 @@ def cmd_collect(args) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="siaga_agent")
+    parser = argparse.ArgumentParser(prog="cygnus_agent")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("enroll", help="register this server with a control plane")
@@ -2623,6 +2880,14 @@ def main() -> int:
 
     p = sub.add_parser("run", help="collect and ship one batch")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser(
+        "migrate",
+        help="carry a siaga-era install across to this one, in place",
+    )
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the plan and change nothing")
+    p.set_defaults(func=cmd_migrate)
 
     p = sub.add_parser("collect", help="collect and print; sends nothing")
     p.add_argument("--state-db", default=None)

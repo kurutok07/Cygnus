@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Rebuild Siaga's images on a host with no route to any registry.
+# Rebuild Cygnus's images on a host with no route to any registry.
 #
 # WHY THIS EXISTS
 #
@@ -42,6 +42,18 @@ export COMPOSE_BAKE=false
 # ---------------------------------------------------------------------------
 
 echo "== checking what is already on this host =="
+
+# The image names below are built by compose as <project>-<service>, and the
+# project name is pinned in docker-compose.yml. If that pin is ever removed,
+# compose falls back to the directory name -- which for a release bundle is
+# cygnus-v0.9.3 and changes every release -- and then every name in this
+# script is wrong AND the stack comes up against empty volumes. Checked here
+# because the symptom (a blank dashboard) looks nothing like the cause.
+if ! grep -qE '^name:[[:space:]]*siaga[[:space:]]*$' docker-compose.yml; then
+  die "docker-compose.yml no longer pins 'name: siaga'. Compose would derive
+  the project name from this directory, look for different volumes, and bring
+  the stack up with an EMPTY database. Restore the pin before upgrading."
+fi
 
 docker image inspect caddy:2-alpine >/dev/null 2>&1 \
   || die "caddy:2-alpine is not in the local image store, and it cannot be

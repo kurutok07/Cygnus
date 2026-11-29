@@ -22,13 +22,13 @@ import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from .. import audit
 from ..config import settings
 from ..crypto import decrypt, encrypt, sha256, verify_hmac
-from .deps import client_ip
+from .deps import agent_identity, client_ip
 from ..db import conn, one
 from ..schemas.events import Collection
 
@@ -173,21 +173,21 @@ async def _authenticated_body(
 @router.post("/ping")
 async def ping(
     request: Request,
-    x_siaga_server: str | None = Header(default=None),
-    x_siaga_signature: str | None = Header(default=None),
+    identity: tuple[str | None, str | None] = Depends(agent_identity),
 ) -> dict:
     """Used by the agent to probe a new endpoint before committing to it."""
-    await _authenticated_body(request, x_siaga_server, x_siaga_signature)
-    return {"ok": True, "server_id": x_siaga_server}
+    server_id, signature = identity
+    await _authenticated_body(request, server_id, signature)
+    return {"ok": True, "server_id": server_id}
 
 
 @router.post("/ingest")
 async def ingest(
     request: Request,
-    x_siaga_server: str | None = Header(default=None),
-    x_siaga_signature: str | None = Header(default=None),
+    identity: tuple[str | None, str | None] = Depends(agent_identity),
 ) -> dict:
-    payload, raw = await _authenticated_body(request, x_siaga_server, x_siaga_signature)
+    authenticated_server_id, signature = identity
+    payload, raw = await _authenticated_body(request, authenticated_server_id, signature)
 
     try:
         collection = Collection.model_validate(payload)
@@ -196,7 +196,7 @@ async def ingest(
         # forever. Recorded so a flood of them is visible.
         audit.record(
             "agent", "ingest.schema_rejected",
-            target_type="server", target_id=x_siaga_server,
+            target_type="server", target_id=authenticated_server_id,
             detail={"errors": exc.errors()[:5]},
         )
         # Say WHICH field, in the response the agent will log.
@@ -221,7 +221,7 @@ async def ingest(
             detail=f"schema validation failed: {where}",
         )
 
-    if str(collection.server_id) != x_siaga_server:
+    if str(collection.server_id) != authenticated_server_id:
         raise HTTPException(status_code=403, detail="server_id does not match credentials")
 
     accepted = 0
@@ -276,7 +276,7 @@ async def ingest(
     if collection.events_truncated:
         audit.record(
             "agent", "ingest.truncated",
-            target_type="server", target_id=x_siaga_server,
+            target_type="server", target_id=authenticated_server_id,
             detail={"dropped": collection.events_truncated},
         )
 

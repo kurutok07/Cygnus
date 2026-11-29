@@ -28,7 +28,11 @@ from .deps import client_ip, current_user
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 
-COOKIE = "siaga_session"
+# Renaming this invalidated every session in flight, once, at the
+# upgrade that introduced it. There is no dual-read: a stale
+# siaga_session cookie is simply not presented, and the holder signs
+# in again. Cheaper than carrying two cookie names forever.
+COOKIE = "cygnus_session"
 
 # Login attempts are throttled per source address. Deliberately strict: this
 # endpoint guards a control plane for a whole fleet.

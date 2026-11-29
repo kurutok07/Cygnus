@@ -31,12 +31,12 @@ import pytest
 
 from app.triage.rules import BULK_WRITE, score_file
 
-AGENT = os.path.join(os.path.dirname(__file__), "..", "..", "agent", "siaga_agent.py")
+AGENT = os.path.join(os.path.dirname(__file__), "..", "..", "agent", "cygnus_agent.py")
 
 
 @pytest.fixture(scope="module")
 def agent():
-    spec = importlib.util.spec_from_file_location("siaga_agent", os.path.abspath(AGENT))
+    spec = importlib.util.spec_from_file_location("cygnus_agent", os.path.abspath(AGENT))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -355,7 +355,7 @@ def test_no_webroot_pattern_ends_in_a_wildcard_directory():
     import os as _os
 
     spec = importlib.util.spec_from_file_location(
-        "siaga_agent", _os.path.abspath(AGENT))
+        "cygnus_agent", _os.path.abspath(AGENT))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
@@ -374,7 +374,7 @@ def test_the_file_ceiling_is_high_enough_not_to_be_hit_by_ordinary_hosting():
     import os as _os
 
     spec = importlib.util.spec_from_file_location(
-        "siaga_agent", _os.path.abspath(AGENT))
+        "cygnus_agent", _os.path.abspath(AGENT))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 

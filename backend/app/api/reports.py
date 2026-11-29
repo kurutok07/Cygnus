@@ -448,7 +448,7 @@ def merged_report(
         headers={
             "Content-Security-Policy": REPORT_CSP,
             "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": 'inline; filename="siaga-combined-report.html"',
+            "Content-Disposition": 'inline; filename="cygnus-combined-report.html"',
             "Referrer-Policy": "no-referrer",
         },
     )
@@ -498,7 +498,7 @@ def view_report(
         headers={
             "Content-Security-Policy": REPORT_CSP,
             "X-Content-Type-Options": "nosniff",
-            "Content-Disposition": 'inline; filename="siaga-report.html"',
+            "Content-Disposition": 'inline; filename="cygnus-report.html"',
             "Referrer-Policy": "no-referrer",
         },
     )

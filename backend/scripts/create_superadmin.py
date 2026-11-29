@@ -16,12 +16,13 @@ import pyotp
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app.crypto import encrypt, hash_password  # noqa: E402
+from app.config import env  # noqa: E402
 
 
 def main() -> int:
-    url = os.environ.get("SIAGA_DATABASE_URL")
+    url = env("DATABASE_URL")
     if not url:
-        print("SIAGA_DATABASE_URL is unset", file=sys.stderr)
+        print("CYGNUS_DATABASE_URL is unset", file=sys.stderr)
         return 2
 
     email = input("email: ").strip()

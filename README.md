@@ -16,14 +16,14 @@ These are load-bearing. Changing one is a design decision, not a refactor.
 - **Events are immutable facts.** Interpretation lives in incidents and
   analyses, never in the event row.
 - **The collector is read-only.** Anything that can change a monitored server
-  lives in a separate program (`agent/siaga_executor.py`), runs only from a
+  lives in a separate program (`agent/cygnus_executor.py`), runs only from a
   fixed action list compiled into that file, requires a human approval in the
   dashboard, and refuses destructive actions unless `allow_destructive` is set
   in a file on *that* machine — which the control plane cannot write. A fully
   compromised control plane still cannot make a monitored server destroy
   anything.
 - **The baseline is the product.** Rules only score what survives it. A new
-  server observes for `SIAGA_LEARNING_HOURS` before anything scores, because
+  server observes for `CYGNUS_OBSERVATION_HOURS` before anything scores, because
   a baseline built on a compromised host records the attacker as normal,
   permanently.
 - **No detection rule is decided from intuition.** Thresholds come from
@@ -54,30 +54,74 @@ offline/        rebuild path for hosts that cannot reach a registry
 local-fixtures/ real host recordings — NOT in git, see below
 ```
 
-## The rename is deliberately incomplete
+## Migrating a siaga-era host
 
-The product is called Cygnus. On disk it is still `siaga` in every place that
-an installed agent or a running deployment depends on:
+The product is Cygnus. On disk it was `siaga`, and a host that already runs
+the old agent is moved across in place:
 
-| Still `siaga` | Why |
-|---|---|
-| `/etc/siaga`, `/opt/siaga`, `/var/lib/siaga` | installed agents read these |
-| `siaga-agent.service`, `siaga-agent.timer` | enabled units on live hosts |
-| `siaga_agent.py`, `siaga_executor.py` | referenced by the units |
-| `SIAGA_*` environment variables | set in `.env` on the server |
-| database name and role | running Postgres volume |
-| `siaga-api` image name | `offline/upgrade.sh` depends on it |
+```sh
+sudo ./install.sh --endpoint https://cygnus.example.com \
+                  --contact "you <you@example.com>"
+```
 
-Renaming these requires an in-place migration that carries `agent.conf`
-(server identity and HMAC secret), `executor.conf` (the admin's destructive
-opt-in) and `state.db` (baselines, webroot inventory, unsent outbox) across to
-the new paths. Uninstall-and-reinstall is **not** a migration: it issues a new
-`server_id`, duplicates the host in the dashboard, restarts the observation
-window fleet-wide, and re-baselines hosts — absorbing any existing compromise
-as normal.
+No `--token`. The installer notices `/etc/siaga/agent.conf`, installs
+alongside it, and runs `cygnus_agent.py migrate`, which:
 
-When that migration lands, the control plane must accept both old and new
-agents for one release, because 40 hosts do not convert in the same second.
+1. stops and disables the old timers **first**, so `state.db` cannot be
+   written while it is read and two agents never report for one `server_id`
+2. copies `agent.conf` across, carrying the existing `server_id` and HMAC
+   secret, so there is no re-enrolment
+3. copies `executor.conf`, preserving whatever `allow_destructive` the
+   administrator of that machine set
+4. copies `state.db` through SQLite's backup API — baseline, webroot
+   inventory, package cache, and any unshipped outbox
+5. moves the quarantine directory, which is evidence
+6. **verifies** with an authenticated `/ping` before anything is torn down,
+   and rolls the old agent back if that fails
+
+Preview it with `cygnus_agent.py migrate --dry-run`.
+
+**Do not uninstall and reinstall instead.** `uninstall.sh` deletes
+`/etc/siaga` and `/var/lib/siaga`, which hold the credential and everything
+the agent has learned. A fresh enrolment issues a new `server_id`, duplicates
+the host in the dashboard, restarts the observation window across the fleet,
+and rebuilds the baseline from nothing — on an already-compromised host, that
+records the attacker as normal, permanently. `triage()` and
+`collect_webroot_files` both warn about exactly this.
+
+### What accepts both spellings, and for how long
+
+| Surface | Old | New | Until |
+|---|---|---|---|
+| Agent HTTP headers | `x-siaga-*` | `x-cygnus-*` | every host shows a post-migration `agent_version` |
+| Environment variables | `SIAGA_*` | `CYGNUS_*` | no deployment still has a `SIAGA_*` .env |
+| auditd rule key | `siaga_exec` | `cygnus_exec` | `enable-auditd.sh` re-run everywhere |
+| Agent config paths | `/etc/siaga` | `/etc/cygnus` | read by `migrate` only |
+
+The agent *sends* only the new header spelling; the control plane accepts
+either. That is safe because the header names are not a credential —
+authentication is the HMAC, computed with the per-server secret — so the name
+only says which secret to check against.
+
+The agent *reads* both auditd keys. Loading the rule is a separate privileged
+step, so an upgraded host still has the old rule in the kernel until someone
+re-runs `enable-auditd.sh`. If only the new key matched, exec collection would
+silently drop to zero fleet-wide and report `idle:no_matching_records`, which
+is indistinguishable from "auditd was never set up here".
+
+### Two things that stay `siaga` on purpose
+
+**The compose project name** is pinned to `siaga` in `docker-compose.yml`.
+Compose derives it from the directory when unset and uses it to prefix volume
+and image names, so an unpinned project would look for `cygnus_pgdata` — a
+new, empty volume — and bring the stack up blank. A release bundle extracts
+to `cygnus-v0.9.3/`, so it would change with every release. Renaming it is a
+volume migration, not an edit; the file explains how.
+
+**The database name, role, and the audit export path** (`/var/lib/siaga/audit`
+inside the container). Renaming these means dumping and restoring a live
+Postgres volume and relocating sealed audit segments, for something no
+operator ever sees.
 
 ## Fixtures and real data
 

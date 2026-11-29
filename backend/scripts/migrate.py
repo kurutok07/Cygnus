@@ -12,9 +12,14 @@ MIGRATIONS = pathlib.Path(__file__).resolve().parent.parent / "migrations"
 
 
 def main() -> int:
-    url = os.environ.get("SIAGA_DATABASE_URL")
+    # Deliberately does not import app.config: this script has to run
+    # when the application package cannot be imported at all, which is
+    # exactly the state a failed migration leaves behind.
+    url = os.environ.get("CYGNUS_DATABASE_URL") or os.environ.get(
+        "SIAGA_DATABASE_URL"
+    )
     if not url:
-        print("SIAGA_DATABASE_URL is unset", file=sys.stderr)
+        print("CYGNUS_DATABASE_URL is unset", file=sys.stderr)
         return 2
 
     with psycopg.connect(url, autocommit=True) as conn:

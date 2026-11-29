@@ -321,7 +321,7 @@ export function ActionsPanel({
       <div className="row" style={{ marginBottom: 10, flexWrap: "wrap" }}>
         <div className="label">Actions</div>
         {data && !data.destructive_enabled && (
-          <span className="pill neutral" title="SIAGA_ENABLE_DESTRUCTIVE is not set">
+          <span className="pill neutral" title="CYGNUS_ENABLE_DESTRUCTIVE is not set">
             destructive disabled
           </span>
         )}
@@ -459,9 +459,9 @@ export function Jobs() {
           <div className="dim" style={{ marginTop: 4 }}>
             <code>kill_process</code>, <code>quarantine_file</code> and{" "}
             <code>disable_cron_entry</code> cannot be queued. Set{" "}
-            <code>SIAGA_ENABLE_DESTRUCTIVE=true</code> and restart the api
+            <code>CYGNUS_ENABLE_DESTRUCTIVE=true</code> and restart the api
             container to allow them. Each monitored server must also opt in
-            separately in <code>/etc/siaga/executor.conf</code> — one switch
+            separately in <code>/etc/cygnus/executor.conf</code> — one switch
             here is not enough, on purpose.
           </div>
         </div>

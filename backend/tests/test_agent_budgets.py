@@ -21,14 +21,14 @@ import pytest
 # In a checkout the agent sits beside the backend. The backend container
 # image does not ship it — it belongs on monitored hosts, not the control
 # plane — so these tests skip there rather than failing confusingly.
-AGENT_PATH = pathlib.Path(__file__).resolve().parents[2] / "agent" / "siaga_agent.py"
+AGENT_PATH = pathlib.Path(__file__).resolve().parents[2] / "agent" / "cygnus_agent.py"
 
 if not AGENT_PATH.exists():
     pytest.skip("agent source not present in this image", allow_module_level=True)
 
 
 def _load_agent():
-    spec = importlib.util.spec_from_file_location("siaga_agent_under_test", AGENT_PATH)
+    spec = importlib.util.spec_from_file_location("cygnus_agent_under_test", AGENT_PATH)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -175,13 +175,13 @@ def test_agent_suppresses_itself_and_its_helpers(monkeypatch):
     import os
 
     c = _collector()
-    c.self_exe = "/usr/local/bin/siaga_agent.py"
+    c.self_exe = "/usr/local/bin/cygnus_agent.py"
     me = os.getpid()
 
     seen = {
         "1:1": _proc(1, 0, "systemd", "/sbin/init"),
-        "50:1": _proc(50, 1, "sh", "/bin/sh -c /usr/local/bin/siaga_agent.py run"),
-        f"{me}:1": _proc(me, 50, "python3", "python3 /usr/local/bin/siaga_agent.py run"),
+        "50:1": _proc(50, 1, "sh", "/bin/sh -c /usr/local/bin/cygnus_agent.py run"),
+        f"{me}:1": _proc(me, 50, "python3", "python3 /usr/local/bin/cygnus_agent.py run"),
         f"{me + 1}:1": _proc(me + 1, me, "dpkg-query", "dpkg-query -S /usr/bin/x"),
         f"{me + 2}:1": _proc(me + 2, me + 1, "grandchild", "something nested"),
         "999:1": _proc(999, 1, "nginx", "nginx: worker process"),
@@ -206,12 +206,12 @@ def test_suppression_does_not_walk_past_the_launcher():
     import os
 
     c = _collector()
-    c.self_exe = "/usr/local/bin/siaga_agent.py"
+    c.self_exe = "/usr/local/bin/cygnus_agent.py"
     me = os.getpid()
 
     seen = {
         "20:1": _proc(20, 1, "bash", "-bash"),                 # operator's shell
-        f"{me}:1": _proc(me, 20, "python3", "python3 /usr/local/bin/siaga_agent.py run"),
+        f"{me}:1": _proc(me, 20, "python3", "python3 /usr/local/bin/cygnus_agent.py run"),
     }
     dropped = c._self_tree(seen)
 

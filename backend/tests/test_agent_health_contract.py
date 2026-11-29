@@ -45,12 +45,12 @@ from pydantic import ValidationError
 
 from app.schemas.events import AgentHealth
 
-AGENT = os.path.join(os.path.dirname(__file__), "..", "..", "agent", "siaga_agent.py")
+AGENT = os.path.join(os.path.dirname(__file__), "..", "..", "agent", "cygnus_agent.py")
 
 
 @pytest.fixture(scope="module")
 def agent():
-    spec = importlib.util.spec_from_file_location("siaga_agent", os.path.abspath(AGENT))
+    spec = importlib.util.spec_from_file_location("cygnus_agent", os.path.abspath(AGENT))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -78,7 +78,7 @@ def _health_keys_the_agent_sends(agent) -> set[str]:
         if {"collection_duration_ms", "truncated_by_stage"} <= keys:
             return keys
     raise AssertionError(
-        "could not find the health dict in siaga_agent.py. If it was "
+        "could not find the health dict in cygnus_agent.py. If it was "
         "restructured, fix this finder — do not delete the test, which is "
         "the only thing standing between a new health field and every "
         "collection on the fleet being rejected."

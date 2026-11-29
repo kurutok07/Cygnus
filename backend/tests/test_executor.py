@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-EXEC_PATH = pathlib.Path(__file__).resolve().parents[2] / "agent" / "siaga_executor.py"
+EXEC_PATH = pathlib.Path(__file__).resolve().parents[2] / "agent" / "cygnus_executor.py"
 
 if not EXEC_PATH.exists():
     pytest.skip("executor source not present in this image", allow_module_level=True)
@@ -31,10 +31,10 @@ if not EXEC_PATH.exists():
 def _load():
     # A throwaway state dir, and config paths that do not exist, so importing
     # the module cannot pick up a real server's enrolment.
-    os.environ.setdefault("SIAGA_CONFIG", "/nonexistent-siaga-agent.conf")
-    os.environ.setdefault("SIAGA_EXEC_CONFIG", "/nonexistent-siaga-exec.conf")
-    os.environ.setdefault("SIAGA_STATE_DIR", tempfile.mkdtemp(prefix="siaga-exec-"))
-    spec = importlib.util.spec_from_file_location("siaga_executor_under_test", EXEC_PATH)
+    os.environ.setdefault("CYGNUS_CONFIG", "/nonexistent-cygnus-agent.conf")
+    os.environ.setdefault("CYGNUS_EXEC_CONFIG", "/nonexistent-cygnus-exec.conf")
+    os.environ.setdefault("CYGNUS_STATE_DIR", tempfile.mkdtemp(prefix="cygnus-exec-"))
+    spec = importlib.util.spec_from_file_location("cygnus_executor_under_test", EXEC_PATH)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -316,6 +316,7 @@ def test_killing_a_nonexistent_process_is_refused():
 
 @pytest.mark.parametrize("path", [
     "/etc/passwd", "/usr/bin/python3", "/bin/sh", "/lib/x", "/boot/vmlinuz",
+    "/opt/cygnus/cygnus_executor.py", "/var/lib/cygnus/state.db",
     "/opt/siaga/siaga_executor.py", "/var/lib/siaga/state.db",
 ])
 def test_quarantining_a_system_path_is_refused(path):
@@ -394,7 +395,7 @@ def test_disable_cron_comments_out_and_keeps_a_backup(tmp_path, monkeypatch):
 
     assert result["line_number"] == 2
     body = crontab.read_text()
-    assert "# disabled by siaga" in body
+    assert "# disabled by cygnus" in body
     assert line in body, "the original text is kept, commented, never deleted"
 
     backup = pathlib.Path(result["backup"])

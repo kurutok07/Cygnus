@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
-# Turn on short-lived process visibility for Siaga.
+# Turn on short-lived process visibility for Cygnus.
 #
 # WHY THIS IS A SEPARATE SCRIPT AND NOT PART OF THE AGENT
 # -------------------------------------------------------
-# siaga_agent.py claims, at the top of the file, that it never writes outside
+# cygnus_agent.py claims, at the top of the file, that it never writes outside
 # its own state directory. That claim is the main thing a client's engineer
 # can check in an afternoon, and it is worth more than the convenience of
 # having the agent configure itself.
@@ -29,7 +29,7 @@
 # that disk is already tight, decide before you run this rather than after.
 #
 # The agent reads at most 8MB of it per collection and reports any gap rather
-# than silently skipping; see MAX_AUDIT_BYTES in siaga_agent.py.
+# than silently skipping; see MAX_AUDIT_BYTES in cygnus_agent.py.
 #
 # Usage:
 #   sudo ./enable-auditd.sh            # install the rule
@@ -37,8 +37,17 @@
 #   sudo ./enable-auditd.sh --status   # what is loaded right now
 set -euo pipefail
 
-RULE_FILE=/etc/audit/rules.d/99-siaga-exec.rules
-KEY=siaga_exec
+RULE_FILE=/etc/audit/rules.d/99-cygnus-exec.rules
+KEY=cygnus_exec
+
+# The rule this one replaces. Both would otherwise stay loaded, and the
+# cost is not cosmetic: every execve on the box would produce TWO audit
+# records instead of one, doubling a log that already runs to millions
+# of lines a day on a busy shared-hosting host. The agent matches
+# either key -- see AUDIT_KEYS in cygnus_agent.py -- so retiring the
+# old rule loses no visibility at all.
+LEGACY_RULE_FILE=/etc/audit/rules.d/99-siaga-exec.rules
+LEGACY_KEY=siaga_exec
 MODE="${1:---enable}"
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -51,10 +60,12 @@ have() { command -v "$1" >/dev/null 2>&1; }
 status() {
   echo "auditd:      $(systemctl is-active auditd 2>/dev/null || echo 'not running')"
   echo "rule file:   $([[ -f $RULE_FILE ]] && echo "$RULE_FILE" || echo 'not installed')"
+  echo "legacy rule: $([[ -f $LEGACY_RULE_FILE ]] && echo PRESENT || echo gone)"
   if have auditctl; then
-    local n
+    local n m
     n=$(auditctl -l 2>/dev/null | grep -c "$KEY" || true)
-    echo "rules loaded: $n"
+    m=$(auditctl -l 2>/dev/null | grep -c "$LEGACY_KEY" || true)
+    echo "rules loaded: $n (plus $m still keyed $LEGACY_KEY)"
   fi
   if [[ -r /var/log/audit/audit.log ]]; then
     echo "log size:    $(du -h /var/log/audit/audit.log | cut -f1)"
@@ -69,17 +80,19 @@ status() {
 if [[ "$MODE" == "--status" ]]; then status; exit 0; fi
 
 if [[ "$MODE" == "--disable" ]]; then
-  rm -f "$RULE_FILE"
+  rm -f "$RULE_FILE" "$LEGACY_RULE_FILE"
   if have auditctl; then
     # Delete our two rules by name, with -d and the same specification used
     # to add them. NOT `auditctl -D`, which deletes every rule on the box:
     # other rules here belong to somebody else — a compliance baseline, the
     # distro's own STIG profile — and removing them while uninstalling a
     # monitoring tool would be a genuinely bad surprise.
-    auditctl -d always,exit -F arch=b64 -S execve -F success=1 -k "$KEY" \
-      >/dev/null 2>&1 || true
-    auditctl -d always,exit -F arch=b32 -S execve -F success=1 -k "$KEY" \
-      >/dev/null 2>&1 || true
+    for k in "$KEY" "$LEGACY_KEY"; do
+      auditctl -d always,exit -F arch=b64 -S execve -F success=1 -k "$k" \
+        >/dev/null 2>&1 || true
+      auditctl -d always,exit -F arch=b32 -S execve -F success=1 -k "$k" \
+        >/dev/null 2>&1 || true
+    done
   fi
   echo "removed: $RULE_FILE and our two loaded rules"
   if have auditctl && auditctl -l 2>/dev/null | grep -q "$KEY"; then
@@ -129,7 +142,7 @@ fi
 
 mkdir -p /etc/audit/rules.d
 cat > "$RULE_FILE" <<EOF
-## Siaga — short-lived process visibility.
+## Cygnus — short-lived process visibility.
 ## Installed by enable-auditd.sh. Remove with: enable-auditd.sh --disable
 ##
 ## One record per successful execve, both syscall tables. The agent reads
@@ -141,6 +154,19 @@ cat > "$RULE_FILE" <<EOF
 EOF
 chmod 0640 "$RULE_FILE"
 echo "installed: $RULE_FILE"
+
+# Retire the siaga-era rule if this host still carries it. Leaving both
+# loaded doubles every execve record for no extra visibility.
+if [[ -f "$LEGACY_RULE_FILE" ]]; then
+  rm -f "$LEGACY_RULE_FILE"
+  if have auditctl; then
+    for a in b64 b32; do
+      auditctl -d always,exit -F arch=$a -S execve -F success=1 -k "$LEGACY_KEY" \
+        >/dev/null 2>&1 || true
+    done
+  fi
+  echo "retired:   the old $LEGACY_KEY rule (it would have doubled every record)"
+fi
 
 # ---------------------------------------------------------------------------
 # keep the log bounded
@@ -186,8 +212,8 @@ echo
 echo "Verify it end to end — this should appear as a finding within one"
 echo "collection, and will not appear in 'ps' because it has already exited:"
 echo
-echo "    mkdir -p /tmp/.siagatest && printf '#!/bin/sh\\necho hi\\n' > /tmp/.siagatest/t"
-echo "    chmod +x /tmp/.siagatest/t && /tmp/.siagatest/t && rm -rf /tmp/.siagatest"
+echo "    mkdir -p /tmp/.cygnustest && printf '#!/bin/sh\\necho hi\\n' > /tmp/.cygnustest/t"
+echo "    chmod +x /tmp/.cygnustest/t && /tmp/.cygnustest/t && rm -rf /tmp/.cygnustest"
 echo
 echo "Watch the volume for a day:  ls -lh /var/log/audit/"
 echo "Turn it off at any time:     $0 --disable"

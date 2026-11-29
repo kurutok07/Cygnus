@@ -4,7 +4,7 @@ Siaga action executor.
 
 THIS IS THE PROGRAM THAT CAN CHANGE THINGS
 ------------------------------------------
-siaga_agent.py observes and never modifies anything outside its own state
+cygnus_agent.py observes and never modifies anything outside its own state
 directory. That claim is auditable precisely because actions are not in it.
 This file is the other half, kept separate so a reviewer can read the
 collector and be done.
@@ -16,7 +16,7 @@ If you are reviewing this file, the questions worth asking are:
   * Can the control plane make this run something not listed below? (No. The
     allow-list is in this file and is checked before dispatch.)
   * Can it run something destructive I did not agree to? (No. Destructive
-    actions require allow_destructive in /etc/siaga/executor.conf, set on
+    actions require allow_destructive in /etc/cygnus/executor.conf, set on
     THIS machine. A compromised control plane cannot set it.)
 
 THE SIX CHECKS ON EVERY JOB
@@ -34,9 +34,9 @@ monitored server might be hostile; this file assumes the control plane might
 be, which is the same discipline pointed the other way.
 
 Usage:
-    siaga_executor.py run            # pull, execute, report; then exit
-    siaga_executor.py list-actions   # print the allow-list and exit
-    siaga_executor.py selftest       # verify config without contacting anyone
+    cygnus_executor.py run            # pull, execute, report; then exit
+    cygnus_executor.py list-actions   # print the allow-list and exit
+    cygnus_executor.py selftest       # verify config without contacting anyone
 """
 
 from __future__ import annotations
@@ -62,9 +62,18 @@ from datetime import datetime, timezone
 
 EXECUTOR_VERSION = "0.1.0"
 
-CONFIG_PATH = os.environ.get("SIAGA_CONFIG", "/etc/siaga/agent.conf")
-EXEC_CONFIG_PATH = os.environ.get("SIAGA_EXEC_CONFIG", "/etc/siaga/executor.conf")
-STATE_DIR = os.environ.get("SIAGA_STATE_DIR", "/var/lib/siaga")
+# CYGNUS_* wins; SIAGA_* is still read so a host part-way through
+# `cygnus_agent.py migrate` does not lose its config because a unit
+# file was replaced before the environment was.
+CONFIG_PATH = os.environ.get("CYGNUS_CONFIG") or os.environ.get(
+    "SIAGA_CONFIG", "/etc/cygnus/agent.conf"
+)
+EXEC_CONFIG_PATH = os.environ.get("CYGNUS_EXEC_CONFIG") or os.environ.get(
+    "SIAGA_EXEC_CONFIG", "/etc/cygnus/executor.conf"
+)
+STATE_DIR = os.environ.get("CYGNUS_STATE_DIR") or os.environ.get(
+    "SIAGA_STATE_DIR", "/var/lib/cygnus"
+)
 STATE_DB = os.path.join(STATE_DIR, "executor.db")
 QUARANTINE_DIR = os.path.join(STATE_DIR, "quarantine")
 
@@ -100,12 +109,20 @@ ACTIONS = {
 # reliable way to lose a server than most malware.
 PROTECTED_PREFIXES = (
     "/bin/", "/sbin/", "/usr/", "/lib/", "/lib64/", "/etc/", "/boot/",
-    "/proc/", "/sys/", "/dev/", "/run/", "/var/lib/siaga/", "/opt/siaga/",
+    "/proc/", "/sys/", "/dev/", "/run/",
+    "/var/lib/cygnus/", "/opt/cygnus/", "/etc/cygnus/",
+    # The install this one replaced. `migrate` disables it but leaves
+    # it on disk, holding the previous state database and any
+    # quarantined files, so it stays as untouchable as the new one.
+    "/var/lib/siaga/", "/opt/siaga/", "/etc/siaga/",
 )
 
 # Processes that must never be killed regardless of what anyone approved.
 PROTECTED_COMMS = {
-    "systemd", "init", "kthreadd", "sshd", "siaga_executor.py", "siaga_agent.py",
+    "systemd", "init", "kthreadd", "sshd",
+    "cygnus_executor.py", "cygnus_agent.py",
+    # A migrated host can still have the old process briefly alive.
+    "siaga_executor.py", "siaga_agent.py",
 }
 
 # Where user crontabs live. A constant so a test can point the scan at a
@@ -440,14 +457,14 @@ def act_set_owner_note(text: str) -> dict:
     the executor's own directory: the note a server's owner reads to find out
     what this software is and who installed it.
     """
-    target = "/opt/siaga/OWNER-NOTE.txt"
-    os.makedirs("/opt/siaga", exist_ok=True)
+    target = "/opt/cygnus/OWNER-NOTE.txt"
+    os.makedirs("/opt/cygnus", exist_ok=True)
     body = (
         "This server is monitored by Siaga.\n"
         f"Note last set {now_iso()}.\n\n"
         f"{text[:2000]}\n\n"
         "The collector is read-only. Actions are listed in "
-        "/opt/siaga/siaga_executor.py and run only when a human approves them.\n"
+        "/opt/cygnus/cygnus_executor.py and run only when a human approves them.\n"
     )
     tmp = target + ".tmp"
     with open(tmp, "w") as fh:
@@ -582,7 +599,7 @@ def act_disable_cron_entry(entry_id: str) -> dict:
             shutil.copy2(path, backup)
             os.chmod(backup, 0o600)
 
-            lines[index] = f"# disabled by siaga {now_iso()}: {line}"
+            lines[index] = f"# disabled by cygnus {now_iso()}: {line}"
             tmp = path + ".siaga.tmp"
             with open(tmp, "w") as fh:
                 fh.write("\n".join(lines) + "\n")
@@ -636,9 +653,9 @@ def post(cfg: Config, path: str, body: dict) -> dict:
         cfg.endpoint + path, data=payload, method="POST",
         headers={
             "content-type": "application/json",
-            "user-agent": f"siaga-executor/{EXECUTOR_VERSION}",
-            "x-siaga-server": cfg.server_id,
-            "x-siaga-signature": sig,
+            "user-agent": f"cygnus-executor/{EXECUTOR_VERSION}",
+            "x-cygnus-server": cfg.server_id,
+            "x-cygnus-signature": sig,
         },
     )
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT, context=ssl_context(cfg)) as resp:
@@ -713,7 +730,7 @@ def accept(cfg: Config, state: State, item: dict) -> tuple[str, str, dict]:
     if kind == "destructive" and not cfg.allow_destructive:
         raise Refused(
             "destructive actions are not enabled on this server. Set "
-            "allow_destructive = true in /etc/siaga/executor.conf to permit "
+            "allow_destructive = true in /etc/cygnus/executor.conf to permit "
             "them; the control plane cannot set this."
         )
 
@@ -722,7 +739,7 @@ def accept(cfg: Config, state: State, item: dict) -> tuple[str, str, dict]:
 
 def run_once(cfg: Config, state: State) -> dict:
     if not cfg.server_id or not cfg.secret:
-        log("not enrolled; run siaga_agent.py enroll first")
+        log("not enrolled; run cygnus_agent.py enroll first")
         return {"error": "not enrolled"}
 
     try:
@@ -849,7 +866,7 @@ def cmd_selftest(args) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="siaga_executor")
+    parser = argparse.ArgumentParser(prog="cygnus_executor")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("run", help="pull approved jobs, run them, report back")

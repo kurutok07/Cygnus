@@ -36,10 +36,10 @@ stream can never leak a row the caller could not already read, and it stays
 correct if an endpoint's scoping changes.
 """
 from __future__ import annotations
+from ..config import env
 
 import asyncio
 import json
-import os
 import time
 
 from fastapi import APIRouter, Depends, Request
@@ -51,12 +51,12 @@ from .deps import current_user, visible_servers
 
 router = APIRouter(prefix="/api/v1", tags=["stream"])
 
-POLL_SECONDS = float(os.environ.get("SIAGA_STREAM_POLL", "3"))
+POLL_SECONDS = float(env("STREAM_POLL", "3"))
 
 # Recycle the connection periodically. EventSource reconnects on its own, and
 # a bounded lifetime means a wedged proxy or a leaked task cannot hold a
 # connection open indefinitely.
-MAX_LIFETIME = float(os.environ.get("SIAGA_STREAM_LIFETIME", "900"))
+MAX_LIFETIME = float(env("STREAM_LIFETIME", "900"))
 
 # How long the browser waits before reconnecting, in milliseconds.
 RETRY_MS = 5000

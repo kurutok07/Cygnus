@@ -10,7 +10,7 @@ from __future__ import annotations
 import ipaddress
 from datetime import datetime, timezone
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Request
 
 from ..crypto import sha256
 from ..db import one, query
@@ -134,3 +134,42 @@ def visible_servers(user: dict, resource: str, verb: str = "read") -> list[str]:
         (user["id"], resource, verb),
     )
     return [str(r["server_id"]) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# agent identity on the wire
+# ---------------------------------------------------------------------------
+
+
+def agent_identity(
+    x_cygnus_server: str | None = Header(default=None, alias="x-cygnus-server"),
+    x_cygnus_signature: str | None = Header(default=None, alias="x-cygnus-signature"),
+    x_siaga_server: str | None = Header(default=None, alias="x-siaga-server"),
+    x_siaga_signature: str | None = Header(default=None, alias="x-siaga-signature"),
+) -> tuple[str | None, str | None]:
+    """
+    Which server is calling, and its HMAC over the body.
+
+    BOTH SPELLINGS, FOR ONE RELEASE
+
+    A fleet does not convert in the same second. While the siaga -> cygnus
+    migration is rolling, some hosts send x-siaga-* and some send x-cygnus-*,
+    and the control plane has to accept either or it locks out every host it
+    has not reached yet — including the ones whose migration failed and which
+    therefore need to keep reporting most of all.
+
+    Accepting both is safe because the header names are not a credential.
+    Authentication is the HMAC, computed with the per-server secret from
+    agent_credentials; the header only says which secret to check against.
+    Renaming it changes nothing an attacker could not already choose.
+
+    The new spelling wins when both are present, so a half-migrated agent
+    that somehow sends both is read as the new one.
+
+    Drop the siaga fallback once every server shows an agent_version from
+    after the migration. The fleet page is what tells you.
+    """
+    return (
+        x_cygnus_server or x_siaga_server,
+        x_cygnus_signature or x_siaga_signature,
+    )

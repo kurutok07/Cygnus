@@ -41,6 +41,7 @@ cheap; none of them is absolute. Anyone who tells you otherwise about a log
 stored on the machine being audited is selling something.
 """
 from __future__ import annotations
+from .config import env
 
 import hashlib
 import hmac
@@ -53,14 +54,14 @@ from .db import conn, one, query
 
 # Where segments land. A separate Docker volume from the database, so losing
 # or rolling back the database does not take the exported record with it.
-EXPORT_DIR = os.environ.get("SIAGA_AUDIT_EXPORT_DIR", "/var/lib/siaga/audit")
+EXPORT_DIR = env("AUDIT_EXPORT_DIR", "/var/lib/siaga/audit")
 
 # Seal at least this many entries at a time, unless forced. Sealing every
 # single entry would produce a file per login.
-MIN_SEAL_ENTRIES = int(os.environ.get("SIAGA_AUDIT_SEAL_MIN", "1"))
+MIN_SEAL_ENTRIES = int(env("AUDIT_SEAL_MIN", "1"))
 
 # Optional: POST each seal somewhere the control plane does not control.
-SHIP_URL = os.environ.get("SIAGA_AUDIT_SHIP_URL", "").strip()
+SHIP_URL = (env("AUDIT_SHIP_URL", "") or "").strip()
 SHIP_TIMEOUT = 10.0
 
 
@@ -68,12 +69,12 @@ def _audit_key() -> bytes:
     """
     Signing key for seals.
 
-    SIAGA_AUDIT_KEY if set, otherwise the main secret. A separate key is worth
+    CYGNUS_AUDIT_KEY if set, otherwise the main secret. A separate key is worth
     setting: it lets the verifier live somewhere that does not hold the key
     that decrypts agent credentials and provider API keys, so checking the
     audit trail does not require handing someone the keys to the fleet.
     """
-    raw = os.environ.get("SIAGA_AUDIT_KEY", "").strip()
+    raw = (env("AUDIT_KEY", "") or "").strip()
     if raw:
         try:
             return bytes.fromhex(raw)

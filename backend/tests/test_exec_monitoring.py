@@ -23,12 +23,12 @@ from app.triage.rules import score_exec, triage, cluster_key_for
 # load the agent, which is not a package
 # ---------------------------------------------------------------------------
 
-AGENT = os.path.join(os.path.dirname(__file__), "..", "..", "agent", "siaga_agent.py")
+AGENT = os.path.join(os.path.dirname(__file__), "..", "..", "agent", "cygnus_agent.py")
 
 
 @pytest.fixture(scope="module")
 def agent():
-    spec = importlib.util.spec_from_file_location("siaga_agent", os.path.abspath(AGENT))
+    spec = importlib.util.spec_from_file_location("cygnus_agent", os.path.abspath(AGENT))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -378,16 +378,59 @@ def test_stage_budgets_still_sum_to_the_collection_cap(agent):
     assert sum(agent.STAGE_BUDGETS.values()) == agent.MAX_EVENTS_PER_COLLECTION
 
 
-def test_the_agent_still_declares_no_new_subprocess_surface(agent):
+MIGRATION_MARKER = "# migration from the siaga-era install"
+
+
+def test_the_collector_still_declares_no_new_subprocess_surface(agent):
     """
-    The read-only claim in this file's header is the thing a reviewer checks.
+    The read-only claim in the agent's header is the thing a reviewer checks.
     Exec monitoring reads a log; it must not have introduced a new way for
     the collector to run commands.
+
+    The region checked ends at the migration section. `migrate` is allowed to
+    shell out -- see the next test for how narrowly -- because disabling a
+    systemd timer requires systemctl and there is no in-process equivalent.
+    It is a subcommand an operator invokes once, by hand, and nothing on the
+    `run` path reaches it.
     """
-    src = open(os.path.abspath(AGENT)).read()
+    src = open(os.path.abspath(AGENT), encoding="utf-8").read()
     body = src.split("class PackageIndex", 1)[1]
     after = body.split("class Collector", 1)[1]
-    assert "subprocess" not in after, "the collector itself must not shell out"
+    collector_and_shipping, marker, _migration = after.partition(MIGRATION_MARKER)
+
+    assert marker, (
+        "the migration section marker moved. This test needs to know where "
+        "the collector ends and the migration begins; without it the check "
+        "below would silently cover nothing."
+    )
+    assert "subprocess" not in collector_and_shipping, (
+        "the collector itself must not shell out"
+    )
+
+
+def test_migration_may_only_shell_out_to_systemctl(agent):
+    """
+    The one permitted exception, pinned.
+
+    If a future change adds `subprocess.run(["rm", ...])` or anything else to
+    the migration path, this fails. The point of allowing systemctl is to stop
+    the old timer before copying its state database -- not to open a general
+    licence to run commands as root.
+    """
+    import re
+
+    src = open(os.path.abspath(AGENT), encoding="utf-8").read()
+    _before, marker, migration = src.partition(MIGRATION_MARKER)
+    assert marker, "migration section marker not found"
+
+    calls = re.findall(r"subprocess\.\w+\(\s*\[?\s*([^,\]\)]*)", migration)
+    assert calls, (
+        "no subprocess call found in the migration section. If the systemctl "
+        "call was removed, remove this test with it rather than leaving a "
+        "guard that asserts nothing."
+    )
+    unexpected = [c for c in calls if "systemctl" not in c]
+    assert not unexpected, f"migration shells out to more than systemctl: {unexpected}"
 
 
 # ---------------------------------------------------------------------------

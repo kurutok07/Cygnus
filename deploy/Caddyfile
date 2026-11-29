@@ -1,4 +1,6 @@
-# Site address comes from SIAGA_HOST in .env, so this file never needs editing
+# Site address comes from CYGNUS_HOST in .env, so this file never needs
+# editing. docker-compose.yml passes SIAGA_HOST as well, so a .env that
+# still uses the old name keeps working.
 # per deployment and an update cannot clobber your settings.
 #
 # Bare IPs send no SNI (the TLS extension carries hostnames only), so Caddy
@@ -11,10 +13,10 @@
 
 {
 	auto_https disable_redirects
-	default_sni {$SIAGA_HOST:localhost}
+	default_sni {$CYGNUS_HOST:localhost}
 }
 
-https://{$SIAGA_HOST:localhost}, https://localhost, https://127.0.0.1 {
+https://{$CYGNUS_HOST:localhost}, https://localhost, https://127.0.0.1 {
 	tls internal
 	# Everything except the event stream. gzip buffers, and a buffered
 	# server-sent-events connection delivers nothing until it fills — which

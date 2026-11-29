@@ -4,7 +4,7 @@ Documentation=file:/opt/siaga/OWNER-NOTE.txt
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /opt/siaga/siaga_executor.py run
+ExecStart=/usr/bin/python3 /opt/cygnus/cygnus_executor.py run
 
 # This is the one component that can change this server, so its confinement
 # is deliberately tighter than the collector's, and everything it is allowed
@@ -13,7 +13,7 @@ ExecStart=/usr/bin/python3 /opt/siaga/siaga_executor.py run
 # It runs as root because the actions it performs — signalling another user's
 # process, moving a file out of a hosting account, reading a crontab — cannot
 # be done otherwise. What stops that being dangerous is not the user it runs
-# as: it is the allow-list compiled into /opt/siaga/siaga_executor.py, the
+# as: it is the allow-list compiled into /opt/cygnus/cygnus_executor.py, the
 # signature and nonce checks on every job, and allow_destructive in
 # /etc/siaga/executor.conf, which only someone on THIS machine can set.
 User=root

@@ -1,3 +1,39 @@
+# ---------------------------------------------------------------------------
+# THE PROJECT NAME IS PINNED, AND IT STILL SAYS siaga
+# ---------------------------------------------------------------------------
+#
+# Compose derives the project name from the directory when it is not set here,
+# and uses it to prefix both volume names and built image names. On the office
+# server the checkout is ~/siaga, which is where `siaga_pgdata`,
+# `siaga_auditlog` and the `siaga-api:latest` image that offline/upgrade.sh
+# looks for all come from.
+#
+# Leaving it implicit is a data-loss trap the moment the directory is renamed:
+#
+#   * this repository is now checked out as Cygnus/, so an unpinned project
+#     would be `cygnus` and compose would look for `cygnus_pgdata` -- a NEW,
+#     EMPTY volume. The database would still be on disk under the old name,
+#     but the stack would come up blank, which reads as total data loss.
+#
+#   * a release bundle extracts to cygnus-v0.9.3/, so the project name would
+#     change with EVERY release, orphaning the volumes every single time.
+#
+# So it is pinned, and it is pinned to the name the existing volumes already
+# carry. Renaming it is a data migration, not an edit:
+#
+#   docker volume create cygnus_pgdata
+#   docker run --rm -v siaga_pgdata:/from -v cygnus_pgdata:/to alpine \
+#     sh -c 'cp -a /from/. /to/'
+#
+# Do that deliberately, with the stack down and a pg_dump in hand, or not at
+# all. Nobody sees this name.
+name: siaga
+
+# Environment variables are read under either prefix: the application reads
+# CYGNUS_* first and falls back to SIAGA_* (see backend/app/config.py), and
+# the interpolation below does the same for .env itself. So an existing .env
+# keeps working untouched, and a new one never needs the old spelling.
+
 services:
   db:
     image: postgres:16-alpine
@@ -18,17 +54,19 @@ services:
   api:
     build: ./backend
     environment:
-      SIAGA_DATABASE_URL: postgresql://siaga:${POSTGRES_PASSWORD}@db:5432/siaga
-      SIAGA_SECRET_KEY: ${SIAGA_SECRET_KEY:?set SIAGA_SECRET_KEY in .env}
-      SIAGA_OBSERVATION_HOURS: ${SIAGA_OBSERVATION_HOURS:-${SIAGA_LEARNING_HOURS:-48}}
+      CYGNUS_DATABASE_URL: postgresql://siaga:${POSTGRES_PASSWORD}@db:5432/siaga
+      CYGNUS_SECRET_KEY: ${CYGNUS_SECRET_KEY:-${SIAGA_SECRET_KEY:?set CYGNUS_SECRET_KEY in .env}}
+      CYGNUS_OBSERVATION_HOURS: ${CYGNUS_OBSERVATION_HOURS:-${SIAGA_OBSERVATION_HOURS:-${SIAGA_LEARNING_HOURS:-48}}}
       # Destructive actions. Off unless set, and this is only half the switch:
-      # each monitored server must also opt in via /etc/siaga/executor.conf.
-      SIAGA_ENABLE_DESTRUCTIVE: ${SIAGA_ENABLE_DESTRUCTIVE:-false}
-      SIAGA_AUDIT_EXPORT_DIR: /var/lib/siaga/audit
+      # each monitored server must also opt in via /etc/cygnus/executor.conf.
+      CYGNUS_ENABLE_DESTRUCTIVE: ${CYGNUS_ENABLE_DESTRUCTIVE:-${SIAGA_ENABLE_DESTRUCTIVE:-false}}
+      # Path unchanged on purpose: the audit volume below is already mounted
+      # there on every running deployment, and segments are evidence.
+      CYGNUS_AUDIT_EXPORT_DIR: /var/lib/siaga/audit
       # Optional: a separate signing key for audit seals, so the audit trail
       # can be checked by someone who should not hold the key that decrypts
       # agent credentials and provider API keys.
-      SIAGA_AUDIT_KEY: ${SIAGA_AUDIT_KEY:-}
+      CYGNUS_AUDIT_KEY: ${CYGNUS_AUDIT_KEY:-${SIAGA_AUDIT_KEY:-}}
     volumes:
       # Deliberately a DIFFERENT volume from pgdata. The whole point of
       # sealing is to survive losing the database; segments sharing its
@@ -46,15 +84,15 @@ services:
     build: ./backend
     command: python worker.py
     environment:
-      SIAGA_DATABASE_URL: postgresql://siaga:${POSTGRES_PASSWORD}@db:5432/siaga
-      SIAGA_SECRET_KEY: ${SIAGA_SECRET_KEY}
-      SIAGA_TRIAGE_INTERVAL: ${SIAGA_TRIAGE_INTERVAL:-60}
-      SIAGA_AUDIT_EXPORT_DIR: /var/lib/siaga/audit
-      SIAGA_AUDIT_KEY: ${SIAGA_AUDIT_KEY:-}
+      CYGNUS_DATABASE_URL: postgresql://siaga:${POSTGRES_PASSWORD}@db:5432/siaga
+      CYGNUS_SECRET_KEY: ${CYGNUS_SECRET_KEY:-${SIAGA_SECRET_KEY}}
+      CYGNUS_TRIAGE_INTERVAL: ${CYGNUS_TRIAGE_INTERVAL:-${SIAGA_TRIAGE_INTERVAL:-60}}
+      CYGNUS_AUDIT_EXPORT_DIR: /var/lib/siaga/audit
+      CYGNUS_AUDIT_KEY: ${CYGNUS_AUDIT_KEY:-${SIAGA_AUDIT_KEY:-}}
       # Optional: POST each seal somewhere this host does not control. Until
       # this is set, an attacker with root here can reach the database AND
       # the segments; afterwards they must also reach wherever this points.
-      SIAGA_AUDIT_SHIP_URL: ${SIAGA_AUDIT_SHIP_URL:-}
+      CYGNUS_AUDIT_SHIP_URL: ${CYGNUS_AUDIT_SHIP_URL:-${SIAGA_AUDIT_SHIP_URL:-}}
     volumes:
       # The worker is what writes the segments; the api only reads them to
       # verify. Same volume, mounted in both.
@@ -69,9 +107,12 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.caddy
     environment:
-      SIAGA_HOST: ${SIAGA_HOST:-localhost}
+      CYGNUS_HOST: ${CYGNUS_HOST:-${SIAGA_HOST:-localhost}}
+      # Caddyfile still reads SIAGA_HOST; both are passed so the same
+      # Caddyfile works before and after the variable is renamed in .env.
+      SIAGA_HOST: ${CYGNUS_HOST:-${SIAGA_HOST:-localhost}}
     ports:
-      - "${SIAGA_HTTPS_PORT:-8443}:443"
+      - "${CYGNUS_HTTPS_PORT:-${SIAGA_HTTPS_PORT:-8443}}:443"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddydata:/data

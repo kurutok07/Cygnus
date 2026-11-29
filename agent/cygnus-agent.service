@@ -1,17 +1,17 @@
 [Unit]
-Description=Siaga collector agent (read-only server monitoring). See /opt/siaga/OWNER-NOTE.txt
-Documentation=file:/opt/siaga/OWNER-NOTE.txt
+Description=Cygnus collector agent (read-only server monitoring). See /opt/cygnus/OWNER-NOTE.txt
+Documentation=file:/opt/cygnus/OWNER-NOTE.txt
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /opt/siaga/siaga_agent.py run
+ExecStart=/usr/bin/python3 /opt/cygnus/cygnus_agent.py run
 
 # The agent needs to read every process, every cron, and the auth log, which
 # is why it runs as root. It is confined to reading: the only writable path
 # is its own state directory. Actions live in a separate executor.
 User=root
 ProtectSystem=strict
-ReadWritePaths=/var/lib/siaga
+ReadWritePaths=/var/lib/cygnus
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectKernelTunables=true
