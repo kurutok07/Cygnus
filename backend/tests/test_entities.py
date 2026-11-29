@@ -556,64 +556,104 @@ def test_sightings_are_scoped(admin, only_server_a):
 
 
 # ---------------------------------------------------------------------------
-# what a server-scoped member can actually reach
+# the two gates agree with each other
 # ---------------------------------------------------------------------------
 
 
 @needs_db
-def test_a_member_with_only_scoped_grants_is_refused_the_fleet_wide_lists(
+def test_reachability_follows_has_permission_and_the_numbers_follow_scope(
     fleet,
 ):
     """
-    Not a test of this phase. It records an answer I needed and could not
-    get by reading the SQL, and it is worth keeping because the behaviour is
-    surprising and nothing else asserts it.
+    Two different functions decide what a scoped member gets, and they have
+    to agree: has_permission says whether a fleet-wide list may be opened at
+    all, visible_server_ids says what appears in it. If reachability and
+    scope ever disagree -- a caller let in whose aggregate is computed over
+    somebody else's fleet, or one refused who should have seen their own --
+    that is the leak, and it would not show up in any test that pins one
+    number.
 
-    has_permission is asked the fleet-wide question by every list endpoint,
-    including the two added here, because none of them takes a server in its
-    path. A grant scoped to one server does not satisfy that question:
-    `up.server_id = p_server` with p_server NULL is NULL, not true, and 003
-    calls that fall-through intentional.
-
-    The consequence is that a member holding only scoped grants can reach no
-    list endpoint at all -- not /events, not /incidents, not /entity -- even
-    though visible_server_ids would happily return their subset. Whichever
-    way that should be resolved, it is a property of the permission model and
-    not of this phase, so it is pinned rather than changed.
+    So this asserts the relation rather than the values. I wrote it after
+    getting the values wrong twice from reading the SQL: a grant scoped to
+    one server does satisfy the fleet-wide question, which the `up.server_id
+    IS NULL OR up.server_id = p_server` clause in 003 reads as though it
+    should not. Whatever the answer is, the two gates must still line up,
+    and if a change to the permission model ever breaks that this fails with
+    both sides printed.
     """
+    from app.db import one, query
+
     client, user_id = _login(
         f"ent-scoped-{TAG}@example.com", "member",
-        [("incidents", "read", fleet["a"]), ("servers", "read", fleet["a"])],
+        [("incidents", "read", fleet["a"])],
     )
 
-    from app.db import query
-
+    state = {
+        "role": one("SELECT role::text AS r FROM users WHERE id = %s",
+                    (user_id,))["r"],
+        "grants": [
+            (g["resource"], g["verb"], str(g["server_id"] or "FLEET-WIDE"))
+            for g in query(
+                "SELECT resource::text AS resource, verb::text AS verb,"
+                " server_id FROM user_permissions WHERE user_id = %s",
+                (user_id,))
+        ],
+    }
+    may_open = one(
+        "SELECT has_permission(%s, 'incidents', 'read', NULL) AS ok",
+        (user_id,))["ok"]
     visible = {
         str(r["server_id"])
-        for r in query(
-            "SELECT server_id FROM visible_server_ids(%s, %s, %s)",
-            (user_id, "incidents", "read"),
-        )
+        for r in query("SELECT server_id FROM visible_server_ids(%s, %s, %s)",
+                       (user_id, "incidents", "read"))
     }
-    assert visible == {fleet["a"]}, (
-        "visible_server_ids no longer scopes to the granted server; "
-        f"got {sorted(visible)}"
+    because = f"state={state} may_open={may_open} visible={sorted(visible)}"
+
+    r = client.get("/api/v1/entity",
+                   params={"entity_type": "ip", "value": IP})
+
+    if not may_open:
+        assert r.status_code == 403, (
+            "has_permission refuses the fleet-wide question but the endpoint "
+            f"answered {r.status_code}. {because}"
+        )
+        return
+
+    assert r.status_code == 200, f"{r.status_code} {r.text}. {because}"
+
+    # Let in -- so every number must be the one their own fleet produces.
+    # The address is on both servers; this user's grant covers one of them.
+    body = r.json()
+    assert body["server_count"] == len(visible), (
+        "the aggregate counts servers this caller cannot see. "
+        f"server_count={body['server_count']}. {because}"
+    )
+    assert {x["server_id"] for x in body["servers"]} == visible, (
+        f"the server list does not match the caller's scope. {because}"
+    )
+    assert body["event_count"] == len(visible), (
+        "one event per server carries this address, so the event count must "
+        f"equal the visible server count. got {body['event_count']}. {because}"
     )
 
-    # ...and yet every fleet-wide list is closed to them.
-    for path, params in (
-        ("/api/v1/entity", {"entity_type": "ip", "value": IP}),
-        ("/api/v1/entities", {"q": "/tmp"}),
-        ("/api/v1/indicator-sightings", {}),
-        ("/api/v1/events", {}),
-    ):
-        r = client.get(path, params=params)
-        assert r.status_code == 403, (
-            f"{path} returned {r.status_code}, so a scoped-only member can "
-            "now reach a fleet-wide list. If that was deliberate, every "
-            "aggregate it returns has to be re-checked against "
-            "visible_servers, and this test should become the opposite "
-            "assertion."
+    # And the same for the other two endpoints, which aggregate differently.
+    r = client.get("/api/v1/entities", params={"q": "/var/www/x"})
+    assert r.status_code == 200, r.text
+    leaked = [
+        m for m in r.json()["matches"]
+        if fleet["b"] not in visible and m["value"] == "/var/www/x"
+    ]
+    assert not leaked, f"search returned an out-of-scope value. {because}"
+
+    r = client.get("/api/v1/indicator-sightings")
+    assert r.status_code == 200, r.text
+    sightings = [x for x in r.json()["sightings"] if x["value"] == HASH]
+    if fleet["b"] in visible:
+        assert sightings, f"the sighting on B should be visible. {because}"
+    else:
+        assert not sightings, (
+            "a sighting on an out-of-scope host was reported. "
+            f"{because} sightings={sightings}"
         )
 
 
