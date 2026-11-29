@@ -415,3 +415,41 @@ def test_no_headers_means_no_identity():
         x_cygnus_server=None, x_cygnus_signature=None,
         x_siaga_server=None, x_siaga_signature=None,
     ) == (None, None)
+
+
+# ---------------------------------------------------------------------------
+# the cookie name, which must be defined exactly once
+# ---------------------------------------------------------------------------
+
+
+def test_the_session_cookie_has_a_single_definition():
+    """
+    Renaming the session cookie broke authentication completely, and every
+    test that could have caught it needed a database it did not have.
+
+    auth.py set one literal and deps.current_user read another, so login
+    returned 200 and set a cookie no route would accept -- a dashboard that
+    takes your password and then behaves as though you never signed in. This
+    costs nothing and runs without Postgres.
+    """
+    from app.api import auth, deps
+
+    assert auth.COOKIE == deps.SESSION_COOKIE
+    assert auth.COOKIE is deps.SESSION_COOKIE, (
+        "auth.COOKIE must be imported from deps, not re-declared with the "
+        "same value -- an equal copy drifts the next time one is edited"
+    )
+
+
+def test_no_module_hardcodes_the_cookie_name():
+    """One definition, enforced against the source rather than trusted."""
+    import pathlib as _p
+
+    app_dir = _p.Path(__file__).resolve().parents[1] / "app"
+    offenders = []
+    for py in app_dir.rglob("*.py"):
+        text = py.read_text(encoding="utf-8")
+        for literal in ('"cygnus_session"', '"siaga_session"'):
+            if literal in text and py.name != "deps.py":
+                offenders.append(f"{py.relative_to(app_dir)}: {literal}")
+    assert not offenders, f"cookie name hardcoded outside deps.py: {offenders}"

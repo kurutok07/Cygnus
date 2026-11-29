@@ -61,8 +61,22 @@ PUBLIC_PATHS = {
 }
 
 
+# The session cookie name, defined HERE and imported by auth.py.
+#
+# It used to be a literal in both files: auth.py set one name and this
+# function read another spelling of it. Renaming the cookie therefore left
+# login returning 200 and every authenticated route afterwards returning 401
+# -- a dashboard that accepts your password and then behaves as though you
+# never signed in. Forty-two tests caught it the first time the API suite ran
+# against a database; none of them could run without one.
+#
+# auth.py imports deps, so the constant lives in the lower module and travels
+# upward. Do not re-declare it there.
+SESSION_COOKIE = "cygnus_session"
+
+
 def current_user(request: Request) -> dict:
-    token = request.cookies.get("siaga_session")
+    token = request.cookies.get(SESSION_COOKIE)
     if not token:
         raise HTTPException(status_code=401, detail="not authenticated")
     row = one(

@@ -24,15 +24,20 @@ from .. import audit
 from ..config import settings
 from ..crypto import decrypt, sha256, verify_password
 from ..db import conn, one, query
-from .deps import client_ip, current_user
+from .deps import SESSION_COOKIE, client_ip, current_user
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 
-# Renaming this invalidated every session in flight, once, at the
-# upgrade that introduced it. There is no dual-read: a stale
-# siaga_session cookie is simply not presented, and the holder signs
-# in again. Cheaper than carrying two cookie names forever.
-COOKIE = "cygnus_session"
+# Imported, never re-declared. Two literals for one cookie is what broke
+# authentication wholesale when the name changed: this file set one and
+# deps.current_user read the other, so login succeeded and every request
+# after it was 401. See SESSION_COOKIE in deps.py.
+#
+# Renaming it invalidated every session in flight, once, at the upgrade that
+# introduced it. There is no dual-read: a stale cookie is simply not
+# presented and the holder signs in again, which is cheaper than carrying two
+# cookie names forever.
+COOKIE = SESSION_COOKIE
 
 # Login attempts are throttled per source address. Deliberately strict: this
 # endpoint guards a control plane for a whole fleet.
