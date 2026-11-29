@@ -123,6 +123,81 @@ inside the container). Renaming these means dumping and restoring a live
 Postgres volume and relocating sealed audit segments, for something no
 operator ever sees.
 
+## Deploying a release
+
+The control plane keeps every release it has installed and switches between
+them with a symlink, so rolling back is a second rather than a rebuild.
+
+```
+/opt/cygnus-control/
+  releases/v0.9.3/      an extracted bundle, exactly as CI built it
+  current -> releases/v0.9.3
+  previous              the tag to go back to
+  shared/.env           the real secrets, linked into each release
+  allowed_signers       which key may sign a release for this machine
+  backups/              a pg_dump taken before every migration
+```
+
+```sh
+cygnus-update ./cygnus-v0.9.3.tar.gz     # from a bundle you carried over
+cygnus-update --fetch v0.9.3             # pull it from the private repo
+cygnus-update --rollback                 # back to the previous release
+cygnus-update --status                   # what is running
+```
+
+It verifies the signature, takes a `pg_dump`, flips the symlink, builds,
+migrates, starts, and checks `/healthz` — and on any failure puts the symlink
+back and brings the previous release up again.
+
+### Two things that are easy to get wrong
+
+**`allowed_signers` lives on the host, never in the bundle.** It decides which
+releases this machine will run. A copy shipped inside the bundle would be
+chosen by whoever produced the bundle, which is the party the signature exists
+to check — verifying a bundle against its own idea of who may sign it verifies
+nothing. The digest has the same limit: anyone who can replace the asset can
+replace the `.sha256` beside it, which is why a good digest is not sufficient
+and a signature is required.
+
+**`cygnus-update` is copied to `/usr/local/sbin/`, not symlinked into
+`current/`.** Bash reads a script incrementally as it runs, so flipping the
+symlink mid-update would swap the file under the interpreter and execute a
+splice of two versions. Each release ships the matching copy at
+`current/scripts/cygnus-update`; installing it is a deliberate `cp`.
+
+### First time: adopting the deployment you already have
+
+```sh
+cygnus-update --adopt ~/siaga --tag v0.9.2
+```
+
+Copies the existing checkout into `releases/`, moves its `.env` to `shared/`,
+and points `current` at it. Nothing is started or stopped, and the original
+directory is left alone until you remove it yourself.
+
+This is safe because the compose project name is pinned (see below), so the
+relocated deployment keeps the same volumes and containers. `--adopt` refuses
+to run if that pin is missing, because without it compose would look for
+volumes under a new name and start against an empty database.
+
+Then, once:
+
+```sh
+scripts/sign-release.sh --init          # on your laptop; prints the line
+# put that line in /opt/cygnus-control/allowed_signers on the server
+cp ~/siaga/scripts/cygnus-update /usr/local/sbin/
+```
+
+For `--fetch`, `/opt/cygnus-control/update.conf` (mode 0600) needs:
+
+```
+repo  = kurutok07/Cygnus
+token = <fine-grained PAT, Contents: Read, that repository only>
+```
+
+The token is passed to curl through a config on stdin rather than on the
+command line, because arguments are visible in `ps` to every user on the box.
+
 ## Fixtures and real data
 
 `local-fixtures/` and `backend/tests/fixtures/compromised-almalinux.json` are
@@ -149,7 +224,7 @@ python scripts/enrich_fixture.py            # regenerate the -pkg variant
 `app/triage/rules.py` is pure stdlib and imports nothing from the database,
 so rule work needs no Postgres.
 
-## Deployment
+## First install, from source
 
 ```sh
 cp .env.example .env     # fill in; generate the two secrets as noted inside
@@ -196,6 +271,4 @@ scripts/sign-release.sh --init     # writes deploy/allowed_signers — commit it
 recording, checked after the tarball is built rather than assumed from
 `.gitignore`.
 
-Still to build: `cygnus-update`, the host-side installer that verifies the
-signature, takes a `pg_dump` before migrating, extracts to `releases/<tag>`,
-flips a `current` symlink, health-checks, and rolls back on failure.
+The host side of this is `cygnus-update`; see **Deploying a release**.

@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+#
+# Install a Cygnus release on the control plane, and roll it back when it
+# does not come up.
+#
+# LAYOUT
+#
+#   /opt/cygnus-control/
+#     releases/v0.9.3/        an extracted bundle, exactly as CI built it
+#     current -> releases/v0.9.3
+#     previous                the tag to go back to, written on each switch
+#     shared/.env             the real secrets; NOT in any bundle, linked in
+#     allowed_signers         the trust anchor, pinned HERE on purpose
+#     backups/                a pg_dump taken before every migration
+#
+# WHY allowed_signers LIVES ON THE HOST AND NOT IN THE BUNDLE
+#
+# It is the thing that decides which releases this machine will run. A copy
+# shipped inside the bundle would be chosen by whoever produced the bundle,
+# which is the party the signature exists to check. Verifying a bundle
+# against its own idea of who is trusted verifies nothing at all.
+#
+# WHY A SIGNATURE AND NOT JUST THE SHA-256
+#
+# The digest proves the download was not corrupted. It does not prove who
+# made it: anyone who can replace the asset can replace the digest beside it.
+# Cygnus runs as root here and can dispatch approved actions to every
+# monitored server, so a release reaching this host needs to have been signed
+# by a key that has never been in CI. See scripts/sign-release.sh.
+#
+# WHY THIS FILE IS INSTALLED TO A STABLE PATH
+#
+# Copy it to /usr/local/sbin/cygnus-update. Do NOT symlink it into
+# current/scripts/: bash reads a script incrementally as it runs, so flipping
+# the symlink mid-run would swap the file out from under the interpreter and
+# execute a spliced mixture of two versions. Updating the updater is a
+# deliberate `cp` from the new release.
+#
+# USAGE
+#
+#   cygnus-update ./cygnus-v0.9.3.tar.gz     install from a local bundle
+#   cygnus-update --fetch v0.9.3             download it, then install
+#   cygnus-update --rollback                 go back to the previous release
+#   cygnus-update --status                   what is deployed right now
+#   cygnus-update --adopt ~/siaga --tag v0.9.2   take over an existing
+#                                                deployment, once
+#
+#   --force          reinstall a tag that is already present
+#   --root DIR       default /opt/cygnus-control, or $CYGNUS_ROOT
+
+set -euo pipefail
+
+ROOT="${CYGNUS_ROOT:-/opt/cygnus-control}"
+NAMESPACE="cygnus-release"
+HEALTH_TIMEOUT=120
+MODE=""
+ARG=""
+TAG=""
+FORCE=0
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+die()  { printf '\nSTOPPED: %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# arguments
+# ---------------------------------------------------------------------------
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --fetch)    MODE=fetch; ARG="${2:?--fetch needs a tag}"; shift 2 ;;
+    --rollback) MODE=rollback; shift ;;
+    --status)   MODE=status; shift ;;
+    --adopt)    MODE=adopt; ARG="${2:?--adopt needs a directory}"; shift 2 ;;
+    --tag)      TAG="${2:?--tag needs a value}"; shift 2 ;;
+    --force)    FORCE=1; shift ;;
+    --root)     ROOT="${2:?--root needs a directory}"; shift 2 ;;
+    -h|--help)  sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*)         die "unknown option: $1" ;;
+    *)          MODE=local; ARG="$1"; shift ;;
+  esac
+done
+[[ -n "$MODE" ]] || { sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+RELEASES="$ROOT/releases"
+CURRENT="$ROOT/current"
+SHARED="$ROOT/shared"
+BACKUPS="$ROOT/backups"
+ALLOWED="$ROOT/allowed_signers"
+PREVIOUS="$ROOT/previous"
+
+compose() { docker compose --project-directory "$1" -f "$1/docker-compose.yml" "${@:2}"; }
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+if [[ "$MODE" == "status" ]]; then
+  say "root:     $ROOT"
+  if [[ -L "$CURRENT" ]]; then
+    say "current:  $(basename "$(readlink -f "$CURRENT")")"
+    [[ -f "$CURRENT/VERSION" ]] && say "version:  $(cat "$CURRENT/VERSION")"
+    [[ -f "$CURRENT/COMMIT"  ]] && say "commit:   $(cat "$CURRENT/COMMIT")"
+  else
+    say "current:  (nothing deployed -- see --adopt)"
+  fi
+  [[ -f "$PREVIOUS" ]] && say "previous: $(cat "$PREVIOUS")"
+  say "installed:"
+  ls -1 "$RELEASES" 2>/dev/null | sed 's/^/  /' || say "  (none)"
+  exit 0
+fi
+
+[[ $EUID -eq 0 ]] || die "run as root: this writes $ROOT and drives docker"
+command -v docker >/dev/null || die "docker not found"
+docker compose version >/dev/null 2>&1 || die "'docker compose' not available"
+
+# ---------------------------------------------------------------------------
+# adopt an existing deployment, once
+# ---------------------------------------------------------------------------
+
+if [[ "$MODE" == "adopt" ]]; then
+  SRC="$(cd "$ARG" 2>/dev/null && pwd)" || die "no such directory: $ARG"
+  [[ -f "$SRC/docker-compose.yml" ]] || die "$SRC has no docker-compose.yml"
+  [[ -n "$TAG" ]] || die "--adopt also needs --tag, naming what is already running"
+  [[ -e "$RELEASES/$TAG" ]] && die "$RELEASES/$TAG already exists"
+
+  # The pin is what makes relocating safe. Compose derives the project name
+  # from the directory when it is unset, and prefixes volume names with it,
+  # so an unpinned project would look for volumes under a new name and bring
+  # the stack up against an empty database.
+  grep -qE '^name:[[:space:]]*siaga[[:space:]]*$' "$SRC/docker-compose.yml" \
+    || die "$SRC/docker-compose.yml does not pin 'name: siaga'. Moving this
+  deployment would make compose look for differently-named volumes and start
+  with an EMPTY database. Add the pin, confirm the stack still comes up, and
+  re-run."
+
+  step "Adopting $SRC as $TAG"
+  install -d -m 0755 "$RELEASES" "$BACKUPS"
+  install -d -m 0700 "$SHARED"
+  cp -a "$SRC" "$RELEASES/$TAG"
+  say "copied (the original is left exactly where it is)"
+
+  if [[ -f "$RELEASES/$TAG/.env" ]]; then
+    mv "$RELEASES/$TAG/.env" "$SHARED/.env"
+    chmod 0600 "$SHARED/.env"
+    ln -s ../../shared/.env "$RELEASES/$TAG/.env"
+    say "secrets moved to $SHARED/.env and linked back in"
+  else
+    say "NOTE: no .env found; put one at $SHARED/.env before the next update"
+  fi
+
+  ln -sfn "releases/$TAG" "$CURRENT"
+  printf '%s\n' "$TAG" > "$PREVIOUS"
+  say "current -> releases/$TAG"
+  say ""
+  say "Nothing was started or stopped. The running stack is untouched."
+  say "Verify with:  cygnus-update --status"
+  say "Then, once you are satisfied, remove $SRC yourself."
+  say ""
+  say "Still to do before the first real update:"
+  say "  1. put your release public key in $ALLOWED"
+  say "     (scripts/sign-release.sh --init prints the line)"
+  say "  2. cp $RELEASES/$TAG/scripts/cygnus-update /usr/local/sbin/"
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# rollback
+# ---------------------------------------------------------------------------
+
+if [[ "$MODE" == "rollback" ]]; then
+  [[ -f "$PREVIOUS" ]] || die "no $PREVIOUS to roll back to"
+  PREV="$(cat "$PREVIOUS")"
+  [[ -d "$RELEASES/$PREV" ]] || die "previous release $PREV is not installed"
+  NOW="$(basename "$(readlink -f "$CURRENT")")"
+  [[ "$PREV" != "$NOW" ]] || die "already on $PREV"
+
+  step "Rolling back $NOW -> $PREV"
+  ln -sfn "releases/$PREV" "$CURRENT"
+  compose "$CURRENT" up -d
+  printf '%s\n' "$NOW" > "$PREVIOUS"
+  say ""
+  say "Code is back on $PREV. THE DATABASE IS NOT."
+  say "Migrations are forward-only, so any that $NOW applied are still there."
+  say "That is usually harmless -- new tables and columns the old code"
+  say "ignores -- but if $NOW changed something destructively, restore the"
+  say "dump taken before it, which discards everything written since:"
+  say "  ls -lt $BACKUPS | head"
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# obtain the bundle
+# ---------------------------------------------------------------------------
+
+install -d -m 0755 "$RELEASES" "$BACKUPS"
+install -d -m 0700 "$SHARED"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+if [[ "$MODE" == "fetch" ]]; then
+  CONF="$ROOT/update.conf"
+  [[ -r "$CONF" ]] || die "no $CONF. It needs, mode 0600:
+    repo  = kurutok07/Cygnus
+    token = <a fine-grained PAT, Contents: Read, that repo only>"
+  # shellcheck disable=SC1090
+  REPO="$(awk -F= '/^[[:space:]]*repo/  {gsub(/[[:space:]]/,"",$2); print $2}' "$CONF")"
+  TOKEN="$(awk -F= '/^[[:space:]]*token/ {gsub(/[[:space:]]/,"",$2); print $2}' "$CONF")"
+  [[ -n "$REPO" && -n "$TOKEN" ]] || die "$CONF needs both repo and token"
+
+  # The token goes in via a curl config on stdin, never on the command line:
+  # arguments are visible in `ps` to every user on this box.
+  gh_api() {
+    curl -sS --fail-with-body -K - "$1" <<CURLCFG
+header = "Authorization: Bearer ${TOKEN}"
+header = "X-GitHub-Api-Version: 2022-11-28"
+header = "$2"
+CURLCFG
+  }
+
+  step "Fetching $ARG from $REPO"
+  META="$WORK/release.json"
+  gh_api "https://api.github.com/repos/$REPO/releases/tags/$ARG" \
+         "Accept: application/vnd.github+json" > "$META" \
+    || die "could not read release $ARG (is the tag right, and the token scoped to $REPO?)"
+
+  # No jq on a minimal host, so the JSON is parsed with python3 -- already
+  # required on this machine: the agent needs it and so does migrate.py.
+  asset_id() {
+    python3 -I -c '
+import json, sys
+rel = json.load(open(sys.argv[1]))
+for a in rel.get("assets", []):
+    if a["name"].endswith(sys.argv[2]):
+        print(a["id"])
+        break
+' "$META" "$1"
+  }
+
+  command -v python3 >/dev/null || die "python3 is needed to read release metadata"
+  ASSET_ID="$(asset_id .tar.gz)"
+  [[ -n "$ASSET_ID" ]] || die "no .tar.gz asset on release $ARG"
+
+  BUNDLE="$WORK/bundle.tar.gz"
+  gh_api "https://api.github.com/repos/$REPO/releases/assets/$ASSET_ID" \
+         "Accept: application/octet-stream" > "$BUNDLE" \
+    || die "could not download the bundle"
+  say "downloaded $(du -h "$BUNDLE" | cut -f1)"
+
+  SIG_ID="$(asset_id .sig)"
+  if [[ -n "$SIG_ID" ]]; then
+    gh_api "https://api.github.com/repos/$REPO/releases/assets/$SIG_ID" \
+           "Accept: application/octet-stream" > "$BUNDLE.sig"
+    say "downloaded signature"
+  fi
+else
+  [[ -r "$ARG" ]] || die "cannot read $ARG"
+  BUNDLE="$(cd "$(dirname "$ARG")" && pwd)/$(basename "$ARG")"
+  [[ -r "$BUNDLE.sig" ]] && cp "$BUNDLE.sig" "$WORK/" 2>/dev/null || true
+fi
+
+# ---------------------------------------------------------------------------
+# verify before trusting a single byte
+# ---------------------------------------------------------------------------
+
+step "Verifying"
+
+if [[ -r "$BUNDLE.sha256" ]]; then
+  ( cd "$(dirname "$BUNDLE")" && sha256sum -c "$(basename "$BUNDLE").sha256" ) \
+    || die "digest mismatch -- the download is not the file that was published"
+  say "digest OK"
+fi
+
+SIGFILE="$BUNDLE.sig"
+[[ -r "$SIGFILE" ]] || SIGFILE="$WORK/$(basename "$BUNDLE").sig"
+[[ -r "$SIGFILE" ]] || die "no signature beside the bundle.
+  A release is signed on a machine that holds the release key, never in CI:
+      scripts/sign-release.sh $(basename "$BUNDLE")
+  Ship the .sig with the .tar.gz."
+[[ -r "$ALLOWED" ]] || die "no trust anchor at $ALLOWED.
+  Put your release public key there -- scripts/sign-release.sh --init prints
+  the line. It must come from you, NOT from the bundle: a bundle that says
+  who is allowed to sign it has not been verified by anyone."
+
+IDENTITY="$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$ALLOWED")"
+[[ -n "$IDENTITY" ]] || die "$ALLOWED has no usable entry"
+ssh-keygen -Y verify -f "$ALLOWED" -I "$IDENTITY" \
+           -n "$NAMESPACE" -s "$SIGFILE" < "$BUNDLE" \
+  || die "SIGNATURE DID NOT VERIFY. Do not install this. Either it was not
+  signed by a key in $ALLOWED, or it changed after it was signed."
+say "signature OK ($IDENTITY)"
+
+# ---------------------------------------------------------------------------
+# unpack
+# ---------------------------------------------------------------------------
+
+TOP="$(tar -tzf "$BUNDLE" | head -1 | cut -d/ -f1)"
+[[ -n "$TOP" ]] || die "empty bundle"
+NEW_TAG="${TAG:-${TOP#cygnus-}}"
+
+if [[ -e "$RELEASES/$NEW_TAG" ]]; then
+  [[ $FORCE -eq 1 ]] || die "$RELEASES/$NEW_TAG already exists (use --force)"
+  rm -rf "$RELEASES/$NEW_TAG"
+fi
+
+step "Unpacking $NEW_TAG"
+tar -xzf "$BUNDLE" -C "$WORK"
+mv "$WORK/$TOP" "$RELEASES/$NEW_TAG"
+
+# .env is never in a bundle -- it is gitignored, and a release that carried
+# secrets would put them in every artefact store it passed through.
+[[ -r "$SHARED/.env" ]] || die "no $SHARED/.env. The stack cannot start without
+  it, and it is deliberately absent from every bundle. Copy the running
+  deployment's .env there, mode 0600, and re-run."
+ln -sfn ../../shared/.env "$RELEASES/$NEW_TAG/.env"
+
+OLD_TAG=""
+[[ -L "$CURRENT" ]] && OLD_TAG="$(basename "$(readlink -f "$CURRENT")")"
+
+# ---------------------------------------------------------------------------
+# back up before anything is changed
+# ---------------------------------------------------------------------------
+
+if [[ -n "$OLD_TAG" ]]; then
+  step "Backing up the database"
+  STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+  DUMP="$BACKUPS/pre-$NEW_TAG-$STAMP.sql.gz"
+  # Migrations are forward-only, so this dump is the only way back from one
+  # that goes wrong. A failure here stops the update rather than being
+  # warned about and carried past.
+  compose "$CURRENT" exec -T db pg_dump -U siaga siaga | gzip > "$DUMP" \
+    || die "pg_dump failed -- refusing to migrate without a way back"
+  say "$DUMP ($(du -h "$DUMP" | cut -f1))"
+fi
+
+# ---------------------------------------------------------------------------
+# switch, build, migrate, start
+# ---------------------------------------------------------------------------
+
+rollback_code() {
+  [[ -n "$OLD_TAG" ]] || return 0
+  say ""
+  say "rolling back to $OLD_TAG"
+  ln -sfn "releases/$OLD_TAG" "$CURRENT"
+  compose "$CURRENT" up -d >/dev/null 2>&1 || true
+}
+
+step "Switching to $NEW_TAG"
+ln -sfn "releases/$NEW_TAG" "$CURRENT"
+
+if ! compose "$CURRENT" build; then
+  rollback_code
+  die "build failed; nothing was migrated and $OLD_TAG is running again"
+fi
+
+if ! compose "$CURRENT" up -d db; then
+  rollback_code
+  die "the database would not start"
+fi
+
+step "Migrating"
+if ! compose "$CURRENT" run --rm --no-deps api python scripts/migrate.py; then
+  rollback_code
+  die "migration failed. The code is back on $OLD_TAG. Check whether the
+  migration applied partially before restoring the dump above -- migrate.py
+  records each file in schema_migrations as it goes, so
+    docker compose exec -T db psql -U siaga siaga -c 'table schema_migrations'
+  tells you how far it got."
+fi
+
+step "Starting"
+compose "$CURRENT" up -d
+
+# ---------------------------------------------------------------------------
+# prove it is actually up
+# ---------------------------------------------------------------------------
+
+step "Health check"
+deadline=$(( SECONDS + HEALTH_TIMEOUT ))
+healthy=0
+while (( SECONDS < deadline )); do
+  if compose "$CURRENT" exec -T api python -c \
+      "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=5).status==200 else 1)" \
+      >/dev/null 2>&1; then
+    healthy=1; break
+  fi
+  sleep 3
+done
+
+if [[ $healthy -ne 1 ]]; then
+  say "api did not answer /healthz within ${HEALTH_TIMEOUT}s"
+  compose "$CURRENT" logs --tail 40 api || true
+  rollback_code
+  die "update failed and was rolled back to $OLD_TAG.
+  The schema is still whatever $NEW_TAG's migrations left it as; see the dump."
+fi
+
+[[ -n "$OLD_TAG" ]] && printf '%s\n' "$OLD_TAG" > "$PREVIOUS"
+
+say ""
+say "Deployed $NEW_TAG."
+[[ -n "$OLD_TAG" ]] && say "Roll back with:  cygnus-update --rollback   (-> $OLD_TAG)"
+say "Update this script itself:  cp $CURRENT/scripts/cygnus-update /usr/local/sbin/"

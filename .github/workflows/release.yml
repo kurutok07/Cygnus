@@ -65,6 +65,10 @@ jobs:
 
       # Laid out so it extracts into a directory named for the release, which
       # is what makes releases/<tag> + a current symlink workable on the host.
+      # scripts/ ships too, so each release carries the cygnus-update that
+      # matches it -- copied to /usr/local/sbin by hand, never symlinked
+      # into current/, because bash reads a running script incrementally and
+      # flipping the symlink mid-update would splice two versions together.
       - name: Assemble the bundle
         env:
           NAME: ${{ steps.v.outputs.name }}
@@ -74,7 +78,7 @@ jobs:
           ROOT="staging/$NAME"
           mkdir -p "$ROOT/offline"
 
-          cp -r backend agent deploy "$ROOT/"
+          cp -r backend agent deploy scripts "$ROOT/"
           cp docker-compose.yml .env.example README.md "$ROOT/"
           cp offline/Dockerfile.api offline/Dockerfile.caddy offline/upgrade.sh \
              "$ROOT/offline/"
