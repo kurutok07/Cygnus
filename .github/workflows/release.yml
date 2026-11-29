@@ -1,0 +1,156 @@
+# Build a deployable bundle when a version tag is pushed.
+#
+# WHY A BUNDLE AND NOT `git pull`
+#
+# The control plane is deployed to hosts with no route to any registry and no
+# node or npm — see offline/upgrade.sh. The dashboard therefore cannot be
+# compiled there, which is why offline/web-dist exists. This workflow is that
+# step automated: compile once here, ship the result.
+#
+# WHY NOTHING IS SIGNED HERE
+#
+# Cygnus runs as root on the control plane and can dispatch approved actions
+# to every monitored server. If the release signing key lived in GitHub
+# Secrets, then compromising this repository would be enough to produce a
+# signed release that the fleet accepts — which is exactly the outcome the
+# signature is supposed to prevent.
+#
+# So CI publishes an UNSIGNED bundle plus its SHA-256. You verify the digest
+# and sign the bundle on your own machine with scripts/sign-release.sh, using
+# a key that has never been here. A malicious release then needs both this
+# repository and your laptop.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (workflow_dispatch only)"
+        required: true
+
+permissions:
+  contents: write        # only to create the release and upload assets
+
+jobs:
+  # A release that has not passed its tests is not a release.
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  bundle:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the dashboard
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Resolve version
+        id: v
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=cygnus-$TAG" >> "$GITHUB_OUTPUT"
+
+      # Laid out so it extracts into a directory named for the release, which
+      # is what makes releases/<tag> + a current symlink workable on the host.
+      - name: Assemble the bundle
+        env:
+          NAME: ${{ steps.v.outputs.name }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ROOT="staging/$NAME"
+          mkdir -p "$ROOT/offline"
+
+          cp -r backend agent deploy "$ROOT/"
+          cp docker-compose.yml .env.example README.md "$ROOT/"
+          cp offline/Dockerfile.api offline/Dockerfile.caddy offline/upgrade.sh \
+             "$ROOT/offline/"
+
+          # The compiled dashboard, where offline/Dockerfile.caddy expects it.
+          cp -r web/dist "$ROOT/offline/web-dist"
+
+          # Source the server has no use for.
+          rm -rf "$ROOT/backend/.pytest_cache" "$ROOT/backend/__pycache__"
+          find "$ROOT" -name '__pycache__' -type d -prune -exec rm -rf {} +
+          find "$ROOT" -name '*.pyc' -delete
+
+          # Real host recordings must never reach a bundle. actions/checkout
+          # does not fetch gitignored files, so in CI these are already
+          # absent — but this same script is runnable locally against a
+          # working tree that has them, and a release bundle is the one
+          # artefact that leaves the building. Prune, then assert.
+          rm -rf "$ROOT/local-fixtures"
+          rm -f  "$ROOT/backend/tests/fixtures/compromised-almalinux.json"
+
+          # So a deployed host can say what it is running.
+          printf '%s\n' "$TAG" > "$ROOT/VERSION"
+          git rev-parse HEAD > "$ROOT/COMMIT"
+
+          tar -C staging --numeric-owner --owner=0 --group=0 \
+              --mtime="@$(git log -1 --format=%ct)" --sort=name \
+              -czf "$NAME.tar.gz" "$NAME"
+
+          sha256sum "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256"
+
+          # Fail the release rather than publish one carrying real data.
+          if tar -tzf "$NAME.tar.gz" | grep -E '(^|/)[.]env$|local-fixtures|compromised-'; then
+            echo "::error::bundle contains secrets or real host recordings" >&2
+            exit 1
+          fi
+          echo "bundle checked: no .env, no host recordings"
+
+      - name: Summarise
+        env:
+          NAME: ${{ steps.v.outputs.name }}
+        run: |
+          {
+            echo "### $NAME"
+            echo
+            echo '```'
+            cat "$NAME.tar.gz.sha256"
+            echo '```'
+            echo
+            echo "**Unsigned.** Verify the digest above, then sign locally:"
+            echo
+            echo '```sh'
+            echo "scripts/sign-release.sh $NAME.tar.gz"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # gh is preinstalled on the runner. Used instead of a third-party
+      # action because this job holds contents:write.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.v.outputs.name }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<NOTE
+          Unsigned build bundle. \`$(cat "$NAME.tar.gz.sha256" | cut -d' ' -f1)\`
+
+          Verify the digest, then sign on a machine that holds the release key:
+
+              scripts/sign-release.sh $NAME.tar.gz
+
+          Deploy the bundle **and** its \`.sig\` together; the installer must
+          refuse a bundle whose signature is missing or does not verify.
+          NOTE
+          )
+          gh release create "$TAG" \
+            --title "$NAME" \
+            --notes "$NOTES" \
+            "$NAME.tar.gz" "$NAME.tar.gz.sha256"

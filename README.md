@@ -115,3 +115,43 @@ docker compose exec api python scripts/create_superadmin.py
 ```
 
 On a host with no registry access, see `offline/upgrade.sh`.
+
+## Releases
+
+Development happens away from the office network; the control plane pulls.
+
+```
+git push                           →  GitHub
+git tag -a v0.9.3 && git push --tags
+                                   →  ci.yml runs the tests on Linux
+                                   →  release.yml builds the dashboard,
+                                      assembles a bundle, publishes it
+                                      with its SHA-256
+scripts/sign-release.sh <bundle>   →  you sign it locally
+                                   →  carry bundle + .sig to the host
+```
+
+The bundle carries the backend, the agent, the migrations, the deploy configs
+and the **compiled** dashboard at `offline/web-dist`, which is where
+`offline/Dockerfile.caddy` looks for it. The control plane needs neither node
+nor a registry.
+
+**CI does not sign.** Cygnus runs as root and can dispatch approved actions to
+every monitored server, so a signing key in GitHub Secrets would mean that
+compromising this repository is enough to produce a release the fleet accepts
+— the exact thing the signature prevents. The key stays on your machine, and a
+malicious release needs both the repository and your laptop.
+
+Set the key up once:
+
+```sh
+scripts/sign-release.sh --init     # writes deploy/allowed_signers — commit it
+```
+
+`release.yml` refuses to publish a bundle containing `.env` or any real host
+recording, checked after the tarball is built rather than assumed from
+`.gitignore`.
+
+Still to build: `cygnus-update`, the host-side installer that verifies the
+signature, takes a `pg_dump` before migrating, extracts to `releases/<tag>`,
+flips a `current` symlink, health-checks, and rolls back on failure.

@@ -1,0 +1,84 @@
+# Tests on every push and pull request.
+#
+# This runs on Linux, which is the point. Eight tests cannot run on the
+# Windows laptop this is developed on:
+#
+#   test_executor.py              imports the agent executor, which does
+#                                 `import pwd` — a Unix-only stdlib module
+#   test_webshell_detection.py    globs POSIX webroot layouts such as
+#   (7 tests)                     /home/*/public_html and creates symlinks
+#
+# So CI is not a formality here; it is the only place the agent-side tests
+# execute at all.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # release.yml invokes this with `uses:`, which requires workflow_call.
+  # Without it the release job fails before it builds anything.
+  workflow_call:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"        # matches backend/Dockerfile
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        working-directory: backend
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        working-directory: backend
+        run: pytest -q --junitxml=../test-results.xml
+
+      # The false-positive suite reads real host recordings that are not in
+      # this repo (see .gitignore), so it skips here. Printed rather than
+      # left silent: a green CI run that skipped the tests which pin the
+      # detection thresholds is not the same as a green run that passed them.
+      - name: Report what was skipped
+        if: always()
+        working-directory: backend
+        run: |
+          echo "### Skipped tests" >> "$GITHUB_STEP_SUMMARY"
+          pytest -q -rs --collect-only >/dev/null 2>&1 || true
+          pytest -rs -q 2>&1 | sed -n '/SKIPPED/p' | sort -u \
+            >> "$GITHUB_STEP_SUMMARY" || true
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Commit sanitised fixtures to make the false-positive suite run here." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-results.xml
+
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"            # matches deploy/Dockerfile.caddy
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      # vite build runs tsc, so this is where a type error surfaces.
+      - name: Build
+        working-directory: web
+        run: npm run build
