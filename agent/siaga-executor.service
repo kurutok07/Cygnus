@@ -1,0 +1,42 @@
+[Unit]
+Description=Siaga action executor (runs approved, allow-listed actions). See /opt/siaga/OWNER-NOTE.txt
+Documentation=file:/opt/siaga/OWNER-NOTE.txt
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/siaga/siaga_executor.py run
+
+# This is the one component that can change this server, so its confinement
+# is deliberately tighter than the collector's, and everything it is allowed
+# to touch is listed rather than implied.
+#
+# It runs as root because the actions it performs — signalling another user's
+# process, moving a file out of a hosting account, reading a crontab — cannot
+# be done otherwise. What stops that being dangerous is not the user it runs
+# as: it is the allow-list compiled into /opt/siaga/siaga_executor.py, the
+# signature and nonce checks on every job, and allow_destructive in
+# /etc/siaga/executor.conf, which only someone on THIS machine can set.
+User=root
+
+ProtectSystem=strict
+# Quarantine lands under /var/lib/siaga; /etc/siaga is read for config, and
+# cron files are written only by disable_cron_entry, which comments a line
+# and keeps a backup beside it.
+ReadWritePaths=/var/lib/siaga /opt/siaga /var/spool/cron /etc/cron.d /etc/crontab
+ReadOnlyPaths=/etc/siaga
+
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryMax=256M
+CPUQuota=25%
+
+# A job that has not finished in two minutes is not going to. Actions here are
+# stat, hash, read and signal — none of them are long-running, and a hung one
+# holding root is worth killing rather than waiting out.
+TimeoutStartSec=120

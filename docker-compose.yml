@@ -1,0 +1,87 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: siaga
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: siaga
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U siaga"]
+      interval: 5s
+      retries: 10
+    # Not published to the host. Only the api container reaches it.
+    expose:
+      - "5432"
+
+  api:
+    build: ./backend
+    environment:
+      SIAGA_DATABASE_URL: postgresql://siaga:${POSTGRES_PASSWORD}@db:5432/siaga
+      SIAGA_SECRET_KEY: ${SIAGA_SECRET_KEY:?set SIAGA_SECRET_KEY in .env}
+      SIAGA_OBSERVATION_HOURS: ${SIAGA_OBSERVATION_HOURS:-${SIAGA_LEARNING_HOURS:-48}}
+      # Destructive actions. Off unless set, and this is only half the switch:
+      # each monitored server must also opt in via /etc/siaga/executor.conf.
+      SIAGA_ENABLE_DESTRUCTIVE: ${SIAGA_ENABLE_DESTRUCTIVE:-false}
+      SIAGA_AUDIT_EXPORT_DIR: /var/lib/siaga/audit
+      # Optional: a separate signing key for audit seals, so the audit trail
+      # can be checked by someone who should not hold the key that decrypts
+      # agent credentials and provider API keys.
+      SIAGA_AUDIT_KEY: ${SIAGA_AUDIT_KEY:-}
+    volumes:
+      # Deliberately a DIFFERENT volume from pgdata. The whole point of
+      # sealing is to survive losing the database; segments sharing its
+      # volume would be destroyed by the same `docker volume rm` that
+      # destroys what they are evidence about.
+      - auditlog:/var/lib/siaga/audit
+    depends_on:
+      db:
+        condition: service_healthy
+    expose:
+      - "8000"
+    restart: unless-stopped
+
+  worker:
+    build: ./backend
+    command: python worker.py
+    environment:
+      SIAGA_DATABASE_URL: postgresql://siaga:${POSTGRES_PASSWORD}@db:5432/siaga
+      SIAGA_SECRET_KEY: ${SIAGA_SECRET_KEY}
+      SIAGA_TRIAGE_INTERVAL: ${SIAGA_TRIAGE_INTERVAL:-60}
+      SIAGA_AUDIT_EXPORT_DIR: /var/lib/siaga/audit
+      SIAGA_AUDIT_KEY: ${SIAGA_AUDIT_KEY:-}
+      # Optional: POST each seal somewhere this host does not control. Until
+      # this is set, an attacker with root here can reach the database AND
+      # the segments; afterwards they must also reach wherever this points.
+      SIAGA_AUDIT_SHIP_URL: ${SIAGA_AUDIT_SHIP_URL:-}
+    volumes:
+      # The worker is what writes the segments; the api only reads them to
+      # verify. Same volume, mounted in both.
+      - auditlog:/var/lib/siaga/audit
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  caddy:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.caddy
+    environment:
+      SIAGA_HOST: ${SIAGA_HOST:-localhost}
+    ports:
+      - "${SIAGA_HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  auditlog:
+  caddydata:
+  caddyconfig:

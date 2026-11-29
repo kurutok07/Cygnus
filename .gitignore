@@ -1,0 +1,46 @@
+# ---------------------------------------------------------------------------
+# Secrets. Never commit.
+# ---------------------------------------------------------------------------
+# .env holds POSTGRES_PASSWORD and CYGNUS_SECRET_KEY. The secret key is the
+# AES-GCM key for agent_credentials.secret_encrypted, users.totp_secret_enc
+# and llm_providers.api_key_encrypted — committing it would expose every
+# agent credential, every TOTP enrolment and every provider API key at once.
+.env
+.env.*
+!.env.example
+
+# ---------------------------------------------------------------------------
+# Real host recordings. Keep local.
+# ---------------------------------------------------------------------------
+# These are genuine agent output from monitored production hosts. They carry
+# live account names, internal addresses and at least one public IP, plus a
+# record of a real compromise. The false-positive tests read them and
+# pytest.skip() cleanly when they are absent, which is the designed
+# behaviour — see _fixture_dir() in backend/tests/test_triage_rules.py.
+#
+# To run those tests in CI, commit a SANITISED copy instead: rewrite account
+# names and addresses while preserving the cmdlines, paths and timings the
+# assertions depend on.
+local-fixtures/
+backend/tests/fixtures/compromised-almalinux.json
+
+# ---------------------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# ---------------------------------------------------------------------------
+# Node
+# ---------------------------------------------------------------------------
+web/node_modules/
+
+# ---------------------------------------------------------------------------
+# Local agent / database artefacts
+# ---------------------------------------------------------------------------
+*.sqlite
+*.sqlite3
+state.db

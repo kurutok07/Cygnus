@@ -1,0 +1,44 @@
+-- Siaga — 014: what an operator decided, and why it matters which word
+--
+-- Until now an incident could end in exactly two ways: `resolved` or
+-- `false_positive`. That is one word too few, and the missing one has been
+-- costing us accuracy all week.
+--
+-- WHY `benign` IS NOT `false_positive`
+--
+-- Two things happened on the fleet in September that both ended with an
+-- operator deciding "this is fine", and they are not the same event:
+--
+--   kp1 opened eight high-severity incidents because `rpm` was installed on
+--   a Debian host with an empty database, so every daemon on the system was
+--   reported as belonging to no package. The RULE WAS WRONG. That is a
+--   false positive, and the correct response was to fix the agent.
+--
+--   tenggirivm-c opened twenty-eight because a composer install landed a
+--   vendored libsvm tree in a webroot with the executable bit set on every
+--   file. The rule saw executables appear in web content and said so. THE
+--   RULE WAS RIGHT. The activity was simply authorised.
+--
+-- Filing the second as a false positive teaches the next person that
+-- `executable_dropped_in_webroot` is unreliable, and the next person after
+-- that deletes it — at which point a real web shell walks in. The distinction
+-- is the difference between "fix the detector" and "this is expected here".
+--
+-- So the four terminal states each imply a different next action:
+--
+--   examined        real, understood, on the record   -> write it up
+--   resolved        real, and dealt with              -> nothing
+--   benign          real, and authorised              -> suppress the identity
+--   false_positive  the rule was wrong                -> fix the rule
+--
+-- `examined` is the one that was missing at the other end. An incident that
+-- has been investigated and understood but not yet remediated had nowhere to
+-- go: leaving it open buried the queue, and closing it as resolved was a lie.
+--
+-- ALTER TYPE ... ADD VALUE cannot run inside a transaction block, and the
+-- migration runner sends each file as one implicit transaction, so this file
+-- contains these statements and nothing else. IF NOT EXISTS makes it
+-- re-runnable.
+
+ALTER TYPE incident_status ADD VALUE IF NOT EXISTS 'examined';
+ALTER TYPE incident_status ADD VALUE IF NOT EXISTS 'benign';

@@ -1,0 +1,542 @@
+import { useState } from "react";
+import { Server, api, navigate, useApi, useAuth, useLive } from "../api";
+import { ErrorBox, EventPill, Loading, Since } from "../components/bits";
+import { AnalysisPanel } from "../components/AnalysisPanel";
+import { ReportPanel } from "./Reports";
+import { PromoteToKnowledge } from "./Knowledge";
+import { ActionsPanel } from "../components/ActionsPanel";
+import { AttackMap } from "../components/AttackMap";
+import { FindingsPanel } from "../components/FindingsPanel";
+
+interface Reason { code: string; weight: number; detail: string }
+
+interface Incident {
+  id: string;
+  server_id: string;
+  hostname: string;
+  trust: string;
+  title: string;
+  status: string;
+  severity: string;
+  score: number;
+  reasons: Reason[];
+  opened_at: string;
+  last_seen_at: string | null;
+  closed_at: string | null;
+  resolution_note?: string | null;
+}
+
+/**
+ * Closing an incident, and reopening one closed in error.
+ *
+ * Until P7.4 there was no way to do either. The columns existed from P1 and
+ * nothing wrote them, so every incident — including every false positive —
+ * stayed on the list forever. A console nobody can clear is a console people
+ * stop reading, which defeats the tool more completely than a missed
+ * detection would.
+ *
+ * A false positive requires a note. It is a claim about the rules being
+ * wrong, and the note is how the next person learns why rather than
+ * rediscovering it.
+ */
+function ResolveControls({
+  incident,
+  onChanged,
+}: {
+  incident: Incident;
+  onChanged: () => void;
+}) {
+  const { can } = useAuth();
+  const [open, setOpen] = useState(false);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  if (!can("incidents", "update", incident.server_id)) return null;
+
+  async function send(status: string) {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api(`/incidents/${incident.id}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status, note: note.trim() || null }),
+      });
+      setOpen(false);
+      setNote("");
+      onChanged();
+    } catch (e: any) {
+      setErr(
+        typeof e?.body?.detail === "string" ? e.body.detail : "Could not save."
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (incident.closed_at) {
+    return (
+      <button onClick={() => send("open")} disabled={busy}>
+        {busy ? "Reopening…" : "Reopen"}
+      </button>
+    );
+  }
+
+  if (!open) {
+    return <button onClick={() => setOpen(true)}>Close incident</button>;
+  }
+
+  return (
+    <div className="resolve-box">
+      <textarea
+        rows={2}
+        placeholder="What was actually going on? (required for a false positive)"
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+        maxLength={4000}
+      />
+      {err && <div className="err" style={{ marginBottom: 6 }}>{err}</div>}
+      <div className="row" style={{ gap: 6 }}>
+        <button onClick={() => send("resolved")} disabled={busy}>
+          Resolved
+        </button>
+        <button onClick={() => send("false_positive")} disabled={busy}>
+          False positive
+        </button>
+        <button className="ghost" onClick={() => setOpen(false)}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SeverityPill({ severity }: { severity: string }) {
+  const cls =
+    severity === "critical" || severity === "high" ? "bad"
+    : severity === "medium" ? "warn"
+    : severity === "low" ? "info"
+    : "neutral";
+  return <span className={`pill ${cls}`}>{severity}</span>;
+}
+
+const SEVERITIES = ["critical", "high", "medium", "low", "info"];
+
+/**
+ * The incident list, filtered, with selection for combined reports.
+ *
+ * WHY FILTERING IS NOT DECORATION HERE
+ *
+ * This console has twice proved it can bury a real finding under its own
+ * output: one empty package database opened eight high-severity incidents on
+ * a clean host, and one composer install opened twenty-eight more. The three
+ * genuinely hostile files on the same page were the ones at the top, and
+ * they were the hardest to see. Narrowing by host, by severity and above all
+ * by signal code is how an operator separates "what is wrong" from "which
+ * rule is misbehaving" — and both questions get asked in the same minute.
+ */
+export function Incidents() {
+  const live = useLive();
+
+  const [status, setStatus] = useState("open");
+  const [severity, setSeverity] = useState<string[]>([]);
+  const [server, setServer] = useState("");
+  const [signal, setSignal] = useState("");
+  const [q, setQ] = useState("");
+  const [appliedQ, setAppliedQ] = useState("");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [audience, setAudience] = useState("engineer");
+
+  const { data: servers } = useApi<Server[]>("/servers");
+  const { data: signals } = useApi<{ signals: { code: string; count: number }[] }>(
+    "/incident-signals", [live.incidents_at]
+  );
+
+  const params = new URLSearchParams();
+  if (status) params.set("status", status);
+  if (severity.length) params.set("severity", severity.join(","));
+  if (server) params.set("server_id", server);
+  if (signal) params.set("signal", signal);
+  if (appliedQ) params.set("q", appliedQ);
+
+  const { data, error, loading, reload } = useApi<{
+    incidents: Incident[]; total: number; truncated: boolean;
+  }>(`/incidents?${params}`, [
+    live.incidents_at, live.open_incidents,
+    status, severity.join(","), server, signal, appliedQ,
+  ]);
+
+  const incidents = data?.incidents ?? [];
+  const filtered = !!(severity.length || server || signal || appliedQ) || status !== "open";
+
+  function toggleSeverity(s: string) {
+    setSeverity((cur) =>
+      cur.includes(s) ? cur.filter((x) => x !== s) : [...cur, s]
+    );
+  }
+
+  function toggle(id: string) {
+    setSelected((cur) => {
+      const next = new Set(cur);
+      next.has(id) ? next.delete(id) : next.add(id);
+      return next;
+    });
+  }
+
+  // Only ids still present in the current view. Selecting three, then
+  // filtering them away, then hitting merge should not quietly produce a
+  // report about incidents the operator can no longer see.
+  const visible = new Set(incidents.map((i) => i.id));
+  const live_selection = [...selected].filter((id) => visible.has(id));
+  const allShown = incidents.length > 0 && live_selection.length === incidents.length;
+
+  function openMerged(extra: Record<string, string>) {
+    const p = new URLSearchParams({ audience, ...extra });
+    // A new tab, not a fetch: the document is served under its own
+    // script-free CSP and is meant to be printed. Rendering it inside the
+    // app would put attacker-authored HTML in the dashboard's own origin.
+    window.open(`/api/v1/reports/merged?${p}`, "_blank", "noopener");
+  }
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h2>Incidents</h2>
+          <p>Scored by rules. No model has looked at these.</p>
+        </div>
+        <button onClick={reload}>Refresh</button>
+      </div>
+
+      <form
+        className="filters"
+        onSubmit={(e) => { e.preventDefault(); setAppliedQ(q.trim()); }}
+      >
+        <div>
+          <label>Status</label>
+          <select value={status} onChange={(e) => setStatus(e.target.value)}>
+            <option value="open">Open</option>
+            <option value="">Any</option>
+            <option value="resolved">Resolved</option>
+            <option value="false_positive">False positive</option>
+          </select>
+        </div>
+        <div>
+          <label>Server</label>
+          <select value={server} onChange={(e) => setServer(e.target.value)}>
+            <option value="">All servers</option>
+            {(servers || []).map((s) => (
+              <option key={s.id} value={s.id}>{s.hostname}</option>
+            ))}
+          </select>
+        </div>
+        <div style={{ minWidth: 230 }}>
+          <label>Signal</label>
+          <select value={signal} onChange={(e) => setSignal(e.target.value)}>
+            <option value="">Any signal</option>
+            {(signals?.signals || []).map((s) => (
+              <option key={s.code} value={s.code}>
+                {s.code} ({s.count})
+              </option>
+            ))}
+          </select>
+        </div>
+        <div style={{ minWidth: 200 }}>
+          <label>Search</label>
+          <input
+            value={q}
+            placeholder="title or hostname"
+            onChange={(e) => setQ(e.target.value)}
+          />
+        </div>
+        <button type="submit">Search</button>
+        {filtered && (
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => {
+              setStatus("open"); setSeverity([]); setServer("");
+              setSignal(""); setQ(""); setAppliedQ("");
+            }}
+          >
+            Clear
+          </button>
+        )}
+      </form>
+
+      <div className="row" style={{ gap: 6, flexWrap: "wrap", marginBottom: 14 }}>
+        {SEVERITIES.map((s) => {
+          const on = severity.includes(s);
+          return (
+            <button
+              key={s}
+              type="button"
+              className={on ? "" : "ghost"}
+              style={{ fontSize: 12, padding: "3px 10px" }}
+              onClick={() => toggleSeverity(s)}
+            >
+              {s}
+            </button>
+          );
+        })}
+      </div>
+
+      {loading ? <Loading /> : error ? <ErrorBox error={error} /> : !incidents.length ? (
+        <div className="empty">
+          <h3>{filtered ? "Nothing matches these filters" : "Nothing scored above the threshold"}</h3>
+          <p>
+            {filtered
+              ? "Widen the filters, or clear them to see everything that is open."
+              : "Triage is running. Either your servers are quiet, or they are still in the observation window where nothing is scored at all."}
+          </p>
+        </div>
+      ) : (
+        <>
+          {data?.truncated && (
+            <div className="notice">
+              <strong>Showing the first {incidents.length}</strong>
+              <div className="dim" style={{ marginTop: 4 }}>
+                There are more than this. Narrow the filters rather than
+                scrolling — a list this long is how the one that matters gets
+                missed.
+              </div>
+            </div>
+          )}
+
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style={{ width: 30 }}>
+                    <input
+                      type="checkbox"
+                      checked={allShown}
+                      aria-label="Select all shown"
+                      onChange={() =>
+                        setSelected(allShown ? new Set() : new Set(visible))
+                      }
+                    />
+                  </th>
+                  <th style={{ width: 90 }}>Severity</th>
+                  <th style={{ width: 60 }} className="right">Score</th>
+                  <th>What</th>
+                  <th style={{ width: 110 }}>Host</th>
+                  <th style={{ width: 200 }}>Top signals</th>
+                  <th style={{ width: 100 }}>Last seen</th>
+                </tr>
+              </thead>
+              <tbody>
+                {incidents.map((i) => (
+                  <tr
+                    key={i.id}
+                    style={{ cursor: "pointer" }}
+                    onClick={() => navigate(`/incidents/${i.id}`)}
+                  >
+                    <td onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={selected.has(i.id)}
+                        aria-label={`Select ${i.title}`}
+                        onChange={() => toggle(i.id)}
+                      />
+                    </td>
+                    <td><SeverityPill severity={i.severity} /></td>
+                    <td className="right mono">{i.score}</td>
+                    <td>
+                      <div style={{ fontWeight: 500 }}>{i.title}</div>
+                      {i.closed_at && (
+                        <span className="pill neutral" style={{ marginTop: 3 }}>
+                          {i.status === "false_positive" ? "false positive" : "resolved"}
+                        </span>
+                      )}
+                    </td>
+                    <td className="dim">
+                      {i.hostname}
+                      {i.trust === "untrusted" && (
+                        <span className="pill bad" style={{ marginLeft: 6 }}>untrusted</span>
+                      )}
+                    </td>
+                    <td className="faint mono" style={{ fontSize: 11 }}>
+                      {(i.reasons || []).slice(0, 3).map((r) => r.code).join(", ")}
+                    </td>
+                    <td className="dim"><Since iso={i.last_seen_at || i.opened_at} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="card mt">
+            <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <div style={{ flex: 1, minWidth: 200 }}>
+                <div className="label">Combined report</div>
+                <div className="dim" style={{ fontSize: 12.5, marginTop: 3 }}>
+                  {live_selection.length
+                    ? `${live_selection.length} selected. One document, each incident on its own page — print it to PDF from the browser.`
+                    : "Tick incidents to bundle them, or export everything shown for one server."}
+                </div>
+              </div>
+              <select value={audience} onChange={(e) => setAudience(e.target.value)}>
+                <option value="engineer">Engineer</option>
+                <option value="client">Client</option>
+              </select>
+              <button
+                disabled={!live_selection.length}
+                onClick={() => openMerged({ ids: live_selection.join(",") })}
+              >
+                Report on {live_selection.length || "…"} selected
+              </button>
+              <button
+                className="ghost"
+                disabled={!server}
+                title={server ? "" : "Pick a server above first"}
+                onClick={() =>
+                  openMerged({
+                    server_id: server,
+                    ...(status ? { status } : {}),
+                    ...(severity.length ? { severity: severity.join(",") } : {}),
+                  })
+                }
+              >
+                Report on this whole server
+              </button>
+              {live_selection.length > 0 && (
+                <button className="ghost" onClick={() => setSelected(new Set())}>
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+interface Detail extends Incident {
+  analysis: null;
+  analysis_note: string;
+  events: {
+    id: number;
+    event_type: string;
+    observed_at: string;
+    subject: string;
+    payload: Record<string, any>;
+  }[];
+}
+
+export function IncidentDetail({ id }: { id: string }) {
+  const live = useLive();
+  const { data, error, loading, reload } = useApi<Detail>(
+    `/incidents/${id}`, [live.incidents_at]
+  );
+
+  if (loading) return <Loading />;
+  if (error) return <ErrorBox error={error} />;
+  if (!data) return null;
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <a href="/incidents" onClick={(e) => { e.preventDefault(); navigate("/incidents"); }}>
+            ← Incidents
+          </a>
+          <h2 style={{ marginTop: 6 }}>{data.title}</h2>
+          <p>
+            {data.hostname} · opened <Since iso={data.opened_at} />
+          </p>
+        </div>
+        <div className="row">
+          <SeverityPill severity={data.severity} />
+          <span className="pill neutral">score {data.score}</span>
+          <ResolveControls incident={data} onChanged={reload} />
+        </div>
+      </div>
+
+      {data.closed_at && (
+        <div className="notice">
+          <strong>
+            {data.status === "false_positive"
+              ? "Closed as a false positive"
+              : "Resolved"}
+          </strong>
+          <div className="dim" style={{ marginTop: 4 }}>
+            {data.resolution_note || "No note was recorded."}
+          </div>
+        </div>
+      )}
+
+      {data.trust === "untrusted" && (
+        <div className="notice bad">
+          <strong>Evidence from an untrusted server</strong>
+          <div className="dim" style={{ marginTop: 4 }}>
+            An attacker with root on this host can fabricate everything below.
+            Treat it as testimony from a suspect.
+          </div>
+        </div>
+      )}
+
+      <div className="card" style={{ marginBottom: 18 }}>
+        <div className="label" style={{ marginBottom: 12 }}>
+          Why this scored {data.score}
+        </div>
+        <table>
+          <tbody>
+            {(data.reasons || []).map((r) => (
+              <tr key={r.code}>
+                <td className="right mono" style={{ width: 50, color: "var(--warn)" }}>
+                  +{r.weight}
+                </td>
+                <td className="mono" style={{ width: 230 }}>{r.code}</td>
+                <td className="dim">{r.detail}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <p className="faint" style={{ fontSize: 12, marginTop: 12, marginBottom: 0 }}>
+          Every score here is explainable: these are deterministic rules, not a
+          model. Thresholds are 25 medium, 50 high, 80 critical.
+        </p>
+      </div>
+
+      <AttackMap incidentId={id} />
+
+      <AnalysisPanel incidentId={id} />
+
+      <ActionsPanel incidentId={id} serverId={data.server_id} />
+
+      <FindingsPanel incidentId={id} serverId={data.server_id} />
+
+      <ReportPanel incidentId={id} />
+
+      <PromoteToKnowledge incidentId={id} />
+
+      <div className="card mt">
+        <div className="label" style={{ marginBottom: 10 }}>
+          Evidence ({data.events.length} events)
+        </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style={{ width: 110 }}>When</th>
+                <th style={{ width: 150 }}>Type</th>
+                <th>Subject</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.events.map((e) => (
+                <tr key={e.id}>
+                  <td className="dim"><Since iso={e.observed_at} /></td>
+                  <td><EventPill type={e.event_type} /></td>
+                  <td className="mono trunc" title={e.subject}>{e.subject}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </>
+  );
+}

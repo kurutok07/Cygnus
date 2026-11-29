@@ -1,0 +1,21 @@
+# Line endings are load-bearing here.
+#
+# This repo is edited on Windows and deployed to Linux servers. A shell script
+# or systemd unit checked out with CRLF fails on the target host: bash reports
+# "bad interpreter: /bin/bash^M" and systemd silently ignores the directive.
+# So everything is stored AND checked out as LF, on every platform.
+* text=auto eol=lf
+
+*.sh        text eol=lf
+*.service   text eol=lf
+*.timer     text eol=lf
+*.py        text eol=lf
+*.sql       text eol=lf
+*.yml       text eol=lf
+*.caddy     text eol=lf
+Caddyfile   text eol=lf
+Dockerfile* text eol=lf
+
+*.png binary
+*.jpg binary
+*.ico binary

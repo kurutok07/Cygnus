@@ -1,0 +1,62 @@
+# Site address comes from SIAGA_HOST in .env, so this file never needs editing
+# per deployment and an update cannot clobber your settings.
+#
+# Bare IPs send no SNI (the TLS extension carries hostnames only), so Caddy
+# would have no name to select a certificate for. default_sni supplies one.
+#
+# Agents trust Caddy's CA certificate rather than pinning a leaf: the internal
+# CA issues 12-hour leaves, so a pinned leaf would break the fleet twice a day.
+# Export it with:
+#   docker-compose exec caddy cat /data/caddy/pki/authorities/local/root.crt
+
+{
+	auto_https disable_redirects
+	default_sni {$SIAGA_HOST:localhost}
+}
+
+https://{$SIAGA_HOST:localhost}, https://localhost, https://127.0.0.1 {
+	tls internal
+	# Everything except the event stream. gzip buffers, and a buffered
+	# server-sent-events connection delivers nothing until it fills — which
+	# for a stream that emits a few bytes every three seconds is never.
+	@compressible not path /api/v1/stream
+	encode @compressible gzip
+
+	# FastAPI sets these on API responses; Caddy serves the SPA, so it must set
+	# them on static responses too or the dashboard shell is unprotected.
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+		-Server
+	}
+
+	# Must come before the general /api/* handler: handle blocks match in
+	# order. flush_interval -1 disables response buffering entirely, so each
+	# frame reaches the browser as it is written.
+	handle /api/v1/stream {
+		reverse_proxy api:8000 {
+			flush_interval -1
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+	handle /healthz {
+		reverse_proxy api:8000
+	}
+	handle /docs* {
+		reverse_proxy api:8000
+	}
+	handle /openapi.json {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+}

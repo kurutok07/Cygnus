@@ -1,0 +1,9 @@
+# Offline rebuild of the dashboard image.
+#
+# The normal Dockerfile.caddy runs `npm install` and `vite build` inside a
+# node:20-alpine stage. Neither node:20-alpine nor the npm registry is
+# reachable from this host, so the bundle was compiled elsewhere and is
+# copied in already built. caddy:2-alpine IS in the local image store, which
+# is why this works at all.
+FROM caddy:2-alpine
+COPY web-dist /srv/web

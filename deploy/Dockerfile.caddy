@@ -1,0 +1,11 @@
+# Builds the dashboard and bakes it into the Caddy image, so deploying needs
+# only Docker. No node, no npm, nothing else installed on the host.
+FROM node:20-alpine AS build
+WORKDIR /build
+COPY web/package.json ./
+RUN npm install
+COPY web/ ./
+RUN npm run build
+
+FROM caddy:2-alpine
+COPY --from=build /build/dist /srv/web

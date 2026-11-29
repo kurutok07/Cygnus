@@ -1,0 +1,28 @@
+# Offline rebuild of the api/worker image.
+#
+# Starts from the image already on this host rather than from
+# python:3.12-slim, because that base is not in the local image store and the
+# box currently has no route to a registry.
+#
+# This is sound rather than a hack: the existing image is python:3.12-slim
+# with the pinned requirements already installed, and P7 adds no new Python
+# dependency — nothing beyond the standard library and httpx, which is
+# already in there. So the only thing that needs to change is the source.
+ARG BASE=siaga-base-api:p5
+FROM ${BASE}
+
+USER root
+WORKDIR /app
+
+# Replace every directory the Dockerfile normally copies. `COPY` merges into
+# an existing directory rather than replacing it, so a file deleted upstream
+# would otherwise survive forever — the directories are cleared first.
+RUN rm -rf /app/app /app/migrations /app/scripts
+COPY app ./app
+COPY migrations ./migrations
+COPY scripts ./scripts
+COPY worker.py .
+
+USER siaga
+EXPOSE 8000
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

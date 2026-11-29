@@ -1,0 +1,15 @@
+[Unit]
+Description=Check for approved Siaga actions every two minutes
+
+[Timer]
+OnBootSec=3min
+# Faster than the collector's ten minutes, because an approved action is
+# something a person is sitting there waiting for. Approvals expire after
+# fifteen minutes, so this gives a job several chances to be collected before
+# it lapses.
+OnUnitActiveSec=2min
+RandomizedDelaySec=20
+Persistent=true
+
+[Install]
+WantedBy=timers.target

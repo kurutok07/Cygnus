@@ -1,0 +1,13 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+psycopg[binary,pool]==3.2.3
+argon2-cffi==23.1.0
+pyotp==2.9.0
+cryptography==44.0.0
+# No vendor SDKs. app/analyzer/providers.py speaks to every provider over
+# plain httpx, so the request stored for audit is literally the request that
+# was sent, and there is no SDK version churn across four dependencies. The
+# anthropic package used to be pinned here and was never imported.
+httpx==0.28.1
+pytest==8.3.4
