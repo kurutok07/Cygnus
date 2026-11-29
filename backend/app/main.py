@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from .api import (actions, admin, analysis, auth, dashboard, entities,
-                  findings, ingest, reports, stream)
+                  findings, ingest, reports, stream, timeline)
 
 app = FastAPI(
     title="Cygnus",
@@ -23,6 +23,7 @@ app.include_router(stream.router)
 app.include_router(actions.router)
 app.include_router(findings.router)
 app.include_router(entities.router)
+app.include_router(timeline.router)
 
 
 @app.get("/healthz")
