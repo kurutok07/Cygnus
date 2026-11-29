@@ -50,6 +50,81 @@ class Signal:
     detail: str
 
 
+# ---------------------------------------------------------------------------
+# signal families
+# ---------------------------------------------------------------------------
+#
+# Which KIND of evidence a signal is. Two signals from the same family are one
+# observation restated, not corroboration: `generic_process_name` and
+# `unpackaged_system_binary` both say "this binary is not what it claims to
+# be", and a process tripping both has been looked at once, from one angle.
+#
+# Finding.opens_incident uses this. A code missing from the map is treated as
+# its own family, which fails toward alerting rather than toward silence;
+# test_every_signal_code_has_a_family is what stops it staying missing.
+SIGNAL_FAMILY: dict[str, str] = {
+    # where it runs from, or where its working directory points
+    "cwd_in_temp": "location",
+    "cwd_in_webroot": "location",
+    "exec_from_temp": "location",
+    "exec_from_webroot": "location",
+    "relative_path_exec": "location",
+    "listener_from_writable_path": "location",
+
+    # what the binary claims to be, and whether a package put it there
+    "generic_process_name": "identity",
+    "unpackaged_system_binary": "identity",
+    "unpackaged_daemon_name": "identity",
+    "daemon_name_collision": "identity",
+    "daemon_name_wrong_directory": "identity",
+    "exec_unpackaged": "identity",
+
+    # the binary's own lifecycle on disk
+    "exe_deleted": "lifecycle",
+    "exec_deleted_binary": "lifecycle",
+    "file_mode_changed": "lifecycle",
+
+    # never seen on this host before
+    "first_seen": "novelty",
+    "exec_first_on_host": "novelty",
+    "new_listening_port": "novelty",
+    "new_web_executable": "novelty",
+    "watched_file_appeared": "novelty",
+
+    # how much of the machine it is taking
+    "high_memory_nonroot": "resource",
+    "mass_parallel_unknown": "resource",
+    "exec_repeated": "resource",
+
+    # it fetches or executes code from somewhere else
+    "exec_inline_downloader": "remote_code",
+    "exec_fetch_from_volatile": "remote_code",
+    "cron_downloads_or_executes": "remote_code",
+    "cron_references_writable_path": "remote_code",
+
+    # a scheduled task changed
+    "cron_new": "schedule",
+
+    # a file we watch was altered
+    "critical_file_changed": "integrity",
+    "critical_file_deleted": "integrity",
+    "php_in_webroot_changed": "integrity",
+
+    # executable content appeared somewhere it has no business being
+    "executable_dropped_in_webroot": "placement",
+    "executable_in_ssh_dir": "placement",
+    "new_file_in_hidden_dir": "placement",
+    "new_file_in_platform_core": "placement",
+
+    # authentication
+    "auth_bruteforce": "auth",
+    "auth_success": "auth",
+
+    # context, zero weight by construction
+    "arrived_during_bulk_write": "marker",
+}
+
+
 @dataclass
 class Finding:
     """One cluster of signals about one thing on one server."""
@@ -79,6 +154,54 @@ class Finding:
         if s >= LOW:
             return "low"
         return "info"
+
+    @property
+    def families(self) -> set[str]:
+        """
+        The distinct kinds of evidence behind this finding.
+
+        Only signals that carry weight count. Two sorts of zero-weight signal
+        exist and neither is corroboration: `arrived_during_bulk_write`, a
+        context marker, and the `*_withdrawn` markers detector_fault leaves
+        when it retracts a rule. Letting a withdrawn rule count toward
+        promotion would mean a rule just proven broken could still help open
+        an incident.
+        """
+        return {
+            SIGNAL_FAMILY.get(s.code, s.code)
+            for s in self.signals
+            if s.weight > 0
+        }
+
+    @property
+    def opens_incident(self) -> bool:
+        """
+        Does this belong in front of an operator, or only in the record?
+
+        Score alone used to decide: anything reaching LOW became an incident.
+        That meant ONE signal above 10 was sufficient, so a single +15
+        `cron_new` on a host where somebody legitimately added a cron job
+        opened one, and so did a lone +15 `generic_process_name`. Every other
+        defence in this module -- the baseline, the observation window,
+        clustering, the corroboration-only weights, detector_fault -- sits
+        upstream of that line and could not help, because the line asked only
+        for a number.
+
+        So below MEDIUM a finding now needs two independent families. That is
+        the same corroboration principle the individual rules already apply,
+        raised to the level of the finding.
+
+        Strong single signals are untouched, which is deliberate: "no package
+        put this here" (`unpackaged_daemon_name`, +45) and "the binary was
+        unlinked while still running" (`exe_deleted`, +60) are facts strong
+        enough to stand alone, and they clear MEDIUM by themselves.
+
+        This never promotes anything the old rule would have dropped: the
+        LOW floor still applies, and the family requirement is additional.
+        """
+        if self.score >= MEDIUM:
+            return True
+        return self.score >= LOW and len(self.families) >= 2
 
     def as_reasons(self) -> list[dict]:
         return [{"code": s.code, "weight": s.weight, "detail": s.detail} for s in self.signals]
@@ -947,7 +1070,7 @@ def triage(
             f.event_ids.append(ev["id"])
 
     return _merge_by_actor(
-        [f for f in clusters.values() if f.severity != "info"]
+        [f for f in clusters.values() if f.opens_incident]
     )
 
 

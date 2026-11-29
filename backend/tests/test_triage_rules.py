@@ -30,7 +30,18 @@ import pathlib
 
 import pytest
 
-from app.triage.rules import normalize_cmdline, score_process, triage
+import ast
+
+from app.triage.rules import (
+    LOW,
+    MEDIUM,
+    SIGNAL_FAMILY,
+    Finding,
+    Signal,
+    normalize_cmdline,
+    score_process,
+    triage,
+)
 
 def _fixture_dir() -> pathlib.Path:
     """
@@ -435,3 +446,126 @@ def test_a_stock_cloudlinux_host_does_not_light_up():
     ]
     for p in stock:
         assert score_process(p, known=False) == [], p["comm"]
+
+
+# ---------------------------------------------------------------------------
+# promotion: what reaches an operator
+# ---------------------------------------------------------------------------
+
+
+def _finding(*signals: Signal) -> Finding:
+    return Finding(
+        cluster_key="k",
+        server_id="s",
+        title="t",
+        subject="subj",
+        username="www-data",
+        signals=list(signals),
+    )
+
+
+def test_every_signal_code_has_a_family():
+    """
+    The family map decides whether two signals corroborate each other, so a
+    code missing from it is scored as its own family and quietly makes
+    promotion easier. Read the codes out of the source rather than listing
+    them here, so adding a rule without a family fails this test instead of
+    being discovered from the alert volume a month later.
+
+    Multi-line Signal(...) calls are why this parses the AST and does not
+    grep: `unpackaged_daemon_name` has its code and its weight on separate
+    lines and a line-oriented pattern misses it.
+    """
+    source = (pathlib.Path(__file__).resolve().parents[1]
+              / "app" / "triage" / "rules.py").read_text(encoding="utf-8")
+    codes = set()
+    for node in ast.walk(ast.parse(source)):
+        if (isinstance(node, ast.Call)
+                and getattr(node.func, "id", None) == "Signal"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)):
+            codes.add(node.args[0].value)
+
+    assert codes, "no Signal codes found — the extraction broke, not the map"
+    missing = sorted(c for c in codes if c not in SIGNAL_FAMILY)
+    assert not missing, f"signal codes with no family: {missing}"
+
+
+def test_a_lone_mid_weight_signal_does_not_open_an_incident():
+    """
+    The regression this whole gate exists for. A single +15 on a host where
+    somebody legitimately added a cron job used to be an incident, because
+    reaching LOW was the only requirement.
+    """
+    f = _finding(Signal("cron_new", 15, "new cron entry"))
+    assert f.score >= LOW
+    assert f.score < MEDIUM
+    assert len(f.families) == 1
+    assert not f.opens_incident
+
+
+def test_two_signals_from_one_family_are_not_corroboration():
+    """first_seen + exec_first_on_host are both 'never seen here before'."""
+    f = _finding(
+        Signal("first_seen", 5, "first seen"),
+        Signal("exec_first_on_host", 8, "first exec"),
+    )
+    assert f.score >= LOW and f.score < MEDIUM
+    assert f.families == {"novelty"}
+    assert not f.opens_incident
+
+
+def test_two_independent_families_below_medium_do_open_an_incident():
+    f = _finding(
+        Signal("exec_first_on_host", 8, "first exec"),
+        Signal("exec_unpackaged", 15, "no package owns it"),
+    )
+    assert f.score < MEDIUM
+    assert f.families == {"novelty", "identity"}
+    assert f.opens_incident
+
+
+def test_a_strong_single_signal_still_stands_alone():
+    """
+    'No package put this here' and 'the binary was unlinked while running'
+    are meant to be sufficient by themselves.
+    """
+    for code, weight in (("unpackaged_daemon_name", 45), ("exe_deleted", 60)):
+        f = _finding(Signal(code, weight, "d"))
+        assert len(f.families) == 1
+        assert f.opens_incident, f"{code} should open an incident alone"
+
+
+def test_a_withdrawn_rule_cannot_help_open_an_incident():
+    """
+    detector_fault retracts a rule by replacing its signal with a zero-weight
+    `<code>_withdrawn` marker. If that marker counted as a family, a rule just
+    proven broken would still supply half the corroboration needed.
+    """
+    f = _finding(
+        Signal("cron_new", 15, "new cron entry"),
+        Signal("unpackaged_daemon_name_withdrawn", 0, "withdrawn: fired on 8/8"),
+    )
+    assert f.score == 15
+    assert f.families == {"schedule"}
+    assert not f.opens_incident
+
+
+def test_a_context_marker_cannot_help_open_an_incident():
+    f = _finding(
+        Signal("new_web_executable", 15, "new php file"),
+        Signal("arrived_during_bulk_write", 0, "part of a bulk write"),
+    )
+    assert f.families == {"novelty"}
+    assert not f.opens_incident
+
+
+def test_promotion_never_adds_what_the_score_floor_dropped():
+    """The gate is strictly narrower than the old one, never wider."""
+    f = _finding(
+        Signal("first_seen", 5, "a"),
+        Signal("auth_success", 3, "b"),
+    )
+    assert f.score < LOW
+    assert len(f.families) == 2
+    assert not f.opens_incident, "the LOW floor must still apply"
