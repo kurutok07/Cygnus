@@ -225,6 +225,7 @@ async def ingest(
         raise HTTPException(status_code=403, detail="server_id does not match credentials")
 
     accepted = 0
+    new_ids: list[int] = []
     with conn() as c:
         row = c.execute(
             "INSERT INTO collections(server_id, agent_run_id, collected_at, agent_version,"
@@ -261,6 +262,24 @@ async def ingest(
             ).fetchone()
             if inserted:
                 accepted += 1
+                new_ids.append(inserted["id"])
+
+        # Entities, in one statement for the whole collection.
+        #
+        # Which payload keys count is defined once, in SQL, by
+        # event_entity_rows (migration 016) -- the same function the backfill
+        # used. Extracting here in Python would be a second copy of that rule
+        # and would drift the first time a key is added.
+        #
+        # Only ids that actually inserted: a replayed collection conflicts on
+        # the dedupe key, returns nothing, and its entities are already here.
+        if new_ids:
+            c.execute(
+                "INSERT INTO event_entities"
+                " (event_id, server_id, entity_type, value, role, observed_at)"
+                " SELECT * FROM event_entity_rows(%s) ON CONFLICT DO NOTHING",
+                (new_ids,),
+            )
 
         c.execute(
             "UPDATE servers SET last_seen_at = now(), agent_version = %s, "
