@@ -501,13 +501,13 @@ def test_the_client_report_explains_what_an_indicator_is_for():
     assert "search for these on other systems" in html
 
 
-def test_siaga_still_states_it_changed_nothing_itself():
+def test_cygnus_still_states_it_changed_nothing_itself():
     """
-    The client report promises Siaga touched nothing. Human actions now
+    The client report promises Cygnus touched nothing. Human actions now
     appear in the same document, so that promise has to stay unambiguous
     rather than being quietly contradicted two sections earlier.
     """
     html = render_html(build(_incident(), _events(), None, "client",
                              investigation=_investigation()))
-    assert "Siaga itself changed nothing" in html
+    assert "Cygnus itself changed nothing" in html
     assert "has <strong>not</strong> " in html

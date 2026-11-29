@@ -243,7 +243,7 @@ export function BaselinePanel({ serverId }: { serverId: string }) {
             {editing.key}
           </div>
           <p className="dim" style={{ fontSize: 13 }}>
-            Siaga will stop opening incidents about this on this server —
+            Cygnus will stop opening incidents about this on this server —
             including from rules that otherwise ignore the baseline entirely.
             Your name and reason are recorded in the audit log.
           </p>

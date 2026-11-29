@@ -1,0 +1,117 @@
+# Cygnus
+
+Agent-based monitoring and triage for a fleet of Linux servers. Collects
+process, exec, cron, listening-port, file-integrity and auth telemetry from
+each host, scores it against a baseline of what is normal *on that host*,
+clusters what survives into incidents, and optionally asks an LLM for a
+second opinion before a human decides.
+
+Built to answer one question faster than SSH can: **what changed on these
+servers, and does it matter?**
+
+## Design commitments
+
+These are load-bearing. Changing one is a design decision, not a refactor.
+
+- **Events are immutable facts.** Interpretation lives in incidents and
+  analyses, never in the event row.
+- **The collector is read-only.** Anything that can change a monitored server
+  lives in a separate program (`agent/siaga_executor.py`), runs only from a
+  fixed action list compiled into that file, requires a human approval in the
+  dashboard, and refuses destructive actions unless `allow_destructive` is set
+  in a file on *that* machine — which the control plane cannot write. A fully
+  compromised control plane still cannot make a monitored server destroy
+  anything.
+- **The baseline is the product.** Rules only score what survives it. A new
+  server observes for `SIAGA_LEARNING_HOURS` before anything scores, because
+  a baseline built on a compromised host records the attacker as normal,
+  permanently.
+- **No detection rule is decided from intuition.** Thresholds come from
+  running `scripts/triage_fixture.py` against real recordings, and the tests
+  pin the numbers.
+- **The audit log is append-only**, hash-chained, enforced by trigger and
+  grant rather than convention, and sealed to a volume separate from the
+  database.
+- **Evidence sent to an LLM is untrusted input.** Process names, paths and
+  cron contents are attacker-authored strings; the prompt says so, and every
+  request is stored post-redaction.
+- **No new Python dependencies without vendoring.** `offline/upgrade.sh`
+  rebuilds the API image from a pinned local base on hosts with no route to
+  any registry and never runs `pip install`. Prefer stdlib, or a static
+  binary shipped in the release bundle.
+
+## Layout
+
+```
+agent/          single-file Python collector + separate executor, stdlib only
+backend/app/    FastAPI control plane
+  triage/       deterministic scoring. No LLM. Works with the API key revoked.
+  analyzer/     LLM second opinion, multi-provider, redacted before egress
+  reports/      engineer- and client-facing output
+backend/migrations/  numbered, forward-only SQL
+web/            React dashboard
+offline/        rebuild path for hosts that cannot reach a registry
+local-fixtures/ real host recordings — NOT in git, see below
+```
+
+## The rename is deliberately incomplete
+
+The product is called Cygnus. On disk it is still `siaga` in every place that
+an installed agent or a running deployment depends on:
+
+| Still `siaga` | Why |
+|---|---|
+| `/etc/siaga`, `/opt/siaga`, `/var/lib/siaga` | installed agents read these |
+| `siaga-agent.service`, `siaga-agent.timer` | enabled units on live hosts |
+| `siaga_agent.py`, `siaga_executor.py` | referenced by the units |
+| `SIAGA_*` environment variables | set in `.env` on the server |
+| database name and role | running Postgres volume |
+| `siaga-api` image name | `offline/upgrade.sh` depends on it |
+
+Renaming these requires an in-place migration that carries `agent.conf`
+(server identity and HMAC secret), `executor.conf` (the admin's destructive
+opt-in) and `state.db` (baselines, webroot inventory, unsent outbox) across to
+the new paths. Uninstall-and-reinstall is **not** a migration: it issues a new
+`server_id`, duplicates the host in the dashboard, restarts the observation
+window fleet-wide, and re-baselines hosts — absorbing any existing compromise
+as normal.
+
+When that migration lands, the control plane must accept both old and new
+agents for one release, because 40 hosts do not convert in the same second.
+
+## Fixtures and real data
+
+`local-fixtures/` and `backend/tests/fixtures/compromised-almalinux.json` are
+genuine agent output from monitored production hosts. They carry live account
+names, internal addresses, a public IP and the record of an actual compromise,
+so they are **not committed**. The false-positive tests `pytest.skip()` when
+they are absent, by design.
+
+To run those tests in CI, commit a sanitised copy: rewrite account names and
+addresses while preserving the cmdlines, paths and timings the assertions
+depend on.
+
+## Development
+
+Triage, scoring, parsers, API and dashboard can all be developed and tested
+without touching a server, against the recordings:
+
+```sh
+cd backend && python -m pytest tests/test_triage_rules.py -q
+python scripts/triage_fixture.py            # tune rules against a recording
+python scripts/enrich_fixture.py            # regenerate the -pkg variant
+```
+
+`app/triage/rules.py` is pure stdlib and imports nothing from the database,
+so rule work needs no Postgres.
+
+## Deployment
+
+```sh
+cp .env.example .env     # fill in; generate the two secrets as noted inside
+docker compose up -d
+docker compose exec api python scripts/migrate.py
+docker compose exec api python scripts/create_superadmin.py
+```
+
+On a host with no registry access, see `offline/upgrade.sh`.

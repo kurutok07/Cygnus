@@ -44,3 +44,10 @@ web/node_modules/
 *.sqlite
 *.sqlite3
 state.db
+
+# ---------------------------------------------------------------------------
+# The old pre-git workflow
+# ---------------------------------------------------------------------------
+# Timestamped copies next to the original. Superseded by git; the ones that
+# existed at import are in the first commit if you ever need them back.
+*.bak-*

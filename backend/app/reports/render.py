@@ -306,7 +306,7 @@ def _masthead(r: dict, kind: str) -> str:
     inc = r["incident"]
     return (
         '<div class="masthead">'
-        f'<div><div class="brand">SIAGA<span>{esc(kind)}</span></div></div>'
+        f'<div><div class="brand">CYGNUS<span>{esc(kind)}</span></div></div>'
         '<div class="meta">'
         f'<div>{esc(inc.get("hostname"))}</div>'          # _ATTACKER_TEXT
         f'<div>Incident {esc(str(inc.get("id"))[:8])}</div>'
@@ -514,7 +514,7 @@ def _investigation_panel(r: dict, audience: str) -> str:
         out.append("<h2>What was done about it</h2>")
         out.append(
             '<p class="small dim">Actions taken by hand during the '
-            "investigation. Siaga itself changed nothing.</p>"
+            "investigation. Cygnus itself changed nothing.</p>"
         )
         out.append(
             "<table><thead><tr><th>When</th><th>Action</th></tr></thead><tbody>"
@@ -905,7 +905,7 @@ def render_merged(
 
     parts.append('<div class="cover">')
     parts.append(
-        '<div class="masthead"><div><div class="brand">SIAGA'
+        '<div class="masthead"><div><div class="brand">CYGNUS'
         "<span>Combined report</span></div></div></div>"
     )
     parts.append(f"<h1>{esc(heading)}</h1>")              # _ATTACKER_TEXT

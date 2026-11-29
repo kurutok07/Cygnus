@@ -434,7 +434,7 @@ export function Activate() {
     <div className="login-wrap">
       <div className="login-box">
         <div className="brand">
-          <h1>SIAGA</h1>
+          <h1>CYGNUS</h1>
           <span>set up your account</span>
         </div>
 

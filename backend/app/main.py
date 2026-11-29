@@ -1,4 +1,4 @@
-"""Siaga control plane."""
+"""Cygnus control plane."""
 from __future__ import annotations
 
 from fastapi import FastAPI
@@ -8,7 +8,7 @@ from .api import (actions, admin, analysis, auth, dashboard, findings,
                   ingest, reports, stream)
 
 app = FastAPI(
-    title="Siaga",
+    title="Cygnus",
     version="0.1.0",
     description="LLM-assisted server incident response.",
 )

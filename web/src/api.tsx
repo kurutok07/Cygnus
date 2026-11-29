@@ -228,10 +228,10 @@ export function useRoute() {
   useEffect(() => {
     const onPop = () => setPath(window.location.pathname);
     window.addEventListener("popstate", onPop);
-    window.addEventListener("siaga:navigate", onPop as any);
+    window.addEventListener("cygnus:navigate", onPop as any);
     return () => {
       window.removeEventListener("popstate", onPop);
-      window.removeEventListener("siaga:navigate", onPop as any);
+      window.removeEventListener("cygnus:navigate", onPop as any);
     };
   }, []);
 
@@ -241,7 +241,7 @@ export function useRoute() {
 export function navigate(to: string) {
   if (window.location.pathname === to) return;
   window.history.pushState({}, "", to);
-  window.dispatchEvent(new Event("siaga:navigate"));
+  window.dispatchEvent(new Event("cygnus:navigate"));
 }
 
 // ---------------------------------------------------------------------------
