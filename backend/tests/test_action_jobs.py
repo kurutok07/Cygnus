@@ -546,13 +546,17 @@ def test_an_agent_can_pull_jobs_under_either_header_spelling(env, prefix):
     says which secret to verify against.
     """
     job_id = _propose(env).json()["id"]
-    env["client"].post(f"/api/v1/jobs/{job_id}/approve")
+    # ApprovalRequest is a required body; without it this 422s and the job is
+    # never approved, so the pull below returns an empty list under BOTH
+    # spellings and looks like a header bug that is not there.
+    assert env["client"].post(f"/api/v1/jobs/{job_id}/approve",
+                              json={"note": None}).status_code == 200
 
     pulled = _agent_post(env, "/api/v1/jobs/pull",
                          {"server_id": env["server_id"]}, prefix=prefix)
 
     assert pulled.status_code == 200, pulled.text
-    assert any(j["id"] == job_id for j in pulled.json()["jobs"])
+    assert job_id in [j["job"]["job_id"] for j in pulled.json()["jobs"]]
 
 
 def test_an_unsigned_request_is_refused_whatever_the_header_spelling(env):
