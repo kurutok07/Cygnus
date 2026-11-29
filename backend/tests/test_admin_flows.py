@@ -571,3 +571,97 @@ def test_a_transient_failure_is_retried_after_the_cooldown(client):
 
     assert recent not in calls, "still inside the cooldown"
     assert stale in calls, "past the cooldown, a transient failure is retried"
+
+
+# ---------------------------------------------------------------------------
+# enrolment tokens
+# ---------------------------------------------------------------------------
+#
+# There was no way to create one before this. The enrol endpoint consumed
+# tokens and nothing minted them, so adding a server meant an INSERT by hand
+# against production Postgres.
+
+
+def test_a_token_is_returned_once_and_only_its_hash_is_kept(client):
+    r = client.post("/api/v1/enrollment-tokens",
+                    json={"label": "batch-1", "max_uses": 5, "ttl_hours": 2})
+    assert r.status_code == 201, r.text
+    token = r.json()["token"]
+    assert len(token) >= 32
+
+    # A database dump must not yield a working token.
+    from app.crypto import sha256
+    from app.db import one
+    row = one("SELECT token_hash, max_uses, use_count FROM enrollment_tokens"
+              " WHERE id = %s", (r.json()["id"],))
+    assert bytes(row["token_hash"]) == sha256(token.encode())
+    assert token.encode() not in bytes(row["token_hash"])
+    assert row["max_uses"] == 5 and row["use_count"] == 0
+
+    # ...and it is never handed back by the listing.
+    listed = client.get("/api/v1/enrollment-tokens").json()["tokens"]
+    mine = next(t for t in listed if t["id"] == r.json()["id"])
+    assert "token" not in mine
+    assert mine["label"] == "batch-1"
+
+
+def test_a_minted_token_actually_enrols_a_server(client):
+    """End to end: the thing the endpoint exists to make possible."""
+    token = client.post("/api/v1/enrollment-tokens",
+                        json={"label": "e2e", "max_uses": 1}).json()["token"]
+
+    from fastapi.testclient import TestClient
+    from app.main import app
+    agent = TestClient(app, base_url="https://testserver")
+    r = agent.post("/api/v1/enroll", json={
+        "token": token,
+        "hostname": "enrol-test.example",
+        "agent_version": "0.4.2",
+        "os_pretty_name": "Ubuntu 22.04.3 LTS",
+        "kernel": "5.15.0",
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["server_id"] and r.json()["secret"]
+
+
+def test_a_token_is_exhausted_by_its_max_uses(client):
+    """max_uses is what stops one batch token enrolling the internet."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    agent = TestClient(app, base_url="https://testserver")
+
+    token = client.post("/api/v1/enrollment-tokens",
+                        json={"label": "once", "max_uses": 1}).json()["token"]
+    body = {"token": token, "hostname": "h1.example", "agent_version": "0.4.2",
+            "os_pretty_name": "Debian 12", "kernel": "6.1.0"}
+    assert agent.post("/api/v1/enroll", json=body).status_code == 200
+    body["hostname"] = "h2.example"
+    assert agent.post("/api/v1/enroll", json=body).status_code == 401
+
+
+def test_revoking_a_token_stops_it_enrolling(client):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    agent = TestClient(app, base_url="https://testserver")
+
+    created = client.post("/api/v1/enrollment-tokens",
+                          json={"label": "revoke-me", "max_uses": 10}).json()
+    assert client.post(
+        f"/api/v1/enrollment-tokens/{created['id']}/revoke").status_code == 200
+
+    r = agent.post("/api/v1/enroll", json={
+        "token": created["token"], "hostname": "nope.example",
+        "agent_version": "0.4.2", "os_pretty_name": "Debian 12",
+        "kernel": "6.1.0",
+    })
+    assert r.status_code == 401
+
+
+def test_minting_is_bounded(client):
+    """A typo must not mint something that can enrol a thousand machines."""
+    assert client.post("/api/v1/enrollment-tokens",
+                       json={"label": "x", "max_uses": 100000}).status_code == 422
+    assert client.post("/api/v1/enrollment-tokens",
+                       json={"label": "x", "ttl_hours": 100000}).status_code == 422
+    assert client.post("/api/v1/enrollment-tokens",
+                       json={"label": ""}).status_code == 422

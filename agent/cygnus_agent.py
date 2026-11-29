@@ -2813,6 +2813,17 @@ def cmd_migrate(args) -> int:
 
 
 def cmd_enroll(args) -> int:
+    # An argument is visible in `ps` to every user on this machine for
+    # as long as the process lives, and an enrolment token is enough to
+    # add a server to the fleet. --token is kept for a human typing one
+    # interactively; anything automated should pipe it.
+    token = args.token
+    if getattr(args, "token_stdin", False):
+        token = sys.stdin.readline().strip()
+    if not token:
+        log("no enrolment token: pass --token or pipe one with --token-stdin")
+        return 2
+
     cfg = Config()
     cfg.cp.read_dict({"agent": {}}) if not cfg.cp.has_section("agent") else None
     endpoint = args.endpoint.rstrip("/")
@@ -2824,7 +2835,7 @@ def cmd_enroll(args) -> int:
     cfg = Config()
 
     body = {
-        "token": args.token,
+        "token": token,
         "hostname": socket.gethostname(),
         "agent_version": AGENT_VERSION,
         "os_pretty_name": next(
@@ -2872,7 +2883,11 @@ def main() -> int:
 
     p = sub.add_parser("enroll", help="register this server with a control plane")
     p.add_argument("--endpoint", required=True)
-    p.add_argument("--token", required=True)
+    p.add_argument("--token", default=None)
+    p.add_argument(
+        "--token-stdin", action="store_true",
+        help="read the token from stdin, so it never appears in ps",
+    )
     p.add_argument("--cert-fingerprint", default=None)
     p.add_argument("--ca-cert", default=None,
                    help="path to the control plane's CA certificate")

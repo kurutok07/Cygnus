@@ -123,6 +123,65 @@ inside the container). Renaming these means dumping and restoring a live
 Postgres volume and relocating sealed audit segments, for something no
 operator ever sees.
 
+## Enrolling servers
+
+Mint a token (Settings -> Enrolment, or `POST /api/v1/enrollment-tokens`),
+then from **your own machine**:
+
+```sh
+cygnus-enroll --endpoint https://cygnus.example.com --hosts hosts.txt               --contact "Bintang <bintang@example.ac.id>"
+```
+
+One host per line in `hosts.txt`; `#` comments and blanks ignored. It fans
+out (8 at a time by default), installs the agent, enrols each host, and
+prints a per-host summary with the real error for anything that failed.
+
+### Why this runs on your workstation
+
+The obvious design is a button in the dashboard: paste a host list, the
+control plane SSHes in and installs. That design also undoes the main
+security property of the system.
+
+Cygnus is built so that compromising the control plane does not hand an
+attacker the fleet — agents dial out, the server holds no credential that
+executes anything on a monitored host, and an approved action is limited to a
+list compiled into the executor. The moment the control plane holds an SSH key
+that opens forty servers as root, all of that is decoration.
+
+So the SSH access used is **yours**: the access you already have, from the
+machine you already use, with your existing agent and `known_hosts`. Nothing
+is stored and the control plane gains no new ability. What it does issue is an
+enrolment token, which only lets a host register itself.
+
+### Three things that are deliberate
+
+**The token never reaches a command line.** `cygnus-enroll` pipes it into
+`ssh`, `install.sh` reads it with `--token-stdin`, and the agent reads it the
+same way. A command line is world-readable in `ps`, these are shared-hosting
+boxes with other people's accounts on them, and a token is enough to add a
+machine to the fleet.
+
+**Unknown host keys are refused** unless you pass `--accept-new-hostkeys`. "A
+key I have not seen before" and "somebody is between me and this server" look
+identical, and this command is about to hand over a token and run a script as
+root.
+
+**Re-running is safe.** A host that is already enrolled is *upgraded* — new
+files, same `server_id`, same baseline — rather than enrolled a second time.
+Without that, re-running the whole list after a few hosts failed would
+duplicate every host that succeeded, split its history across two entries, and
+restart its observation window.
+
+### Tokens
+
+`max_uses` and a short TTL (2 hours by default) bound the damage if one leaks:
+it can add that many servers, until it expires, and nothing else. Only the
+hash is stored, so a database dump yields nothing usable and a lost token is
+re-minted rather than recovered. Revoking expires it immediately.
+
+Minting is superadmin-only and not delegable, for the same reason as creating
+users and rotating agent credentials.
+
 ## Deploying a release
 
 The control plane keeps every release it has installed and switches between

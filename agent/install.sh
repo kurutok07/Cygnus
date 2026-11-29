@@ -6,9 +6,13 @@
 # that asks you to pipe a URL into bash has not earned your trust.
 #
 # Usage:
-#   sudo ./install.sh --endpoint https://cygnus.example.com --token ENROLMENT_TOKEN \
+#   sudo ./install.sh --endpoint https://cygnus.example.com \
+#                     --token ENROLMENT_TOKEN \
 #                     [--ca-cert /path/to/ca.crt] [--interval 10min] \
 #                     [--contact "Bintang <bintang@example.ac.id>"]
+#
+#   ...or --token-stdin in place of --token, reading it from stdin so the
+#   token never appears in `ps`. cygnus-enroll always uses that form.
 #
 #   sudo ./install.sh --endpoint https://cygnus.example.com
 #       ...on a host that already runs the siaga-era agent. No token is
@@ -45,10 +49,16 @@
 set -euo pipefail
 
 ENDPOINT=""; TOKEN=""; FINGERPRINT=""; CA_CERT=""; INTERVAL="10min"; CONTACT=""
+TOKEN_STDIN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --endpoint) ENDPOINT="$2"; shift 2 ;;
     --token) TOKEN="$2"; shift 2 ;;
+    # Read the token from stdin instead of an argument. A command
+    # line is world-readable in `ps` for as long as the process
+    # lives, and an enrolment token is enough to add a machine to
+    # the fleet. cygnus-enroll always uses this.
+    --token-stdin) TOKEN_STDIN=1; shift ;;
     --cert-fingerprint) FINGERPRINT="$2"; shift 2 ;;
     --ca-cert) CA_CERT="$2"; shift 2 ;;
     --interval) INTERVAL="$2"; shift 2 ;;
@@ -57,11 +67,32 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ $TOKEN_STDIN -eq 1 ]]; then
+  IFS= read -r TOKEN || true
+  [[ -n "$TOKEN" ]] || { echo "--token-stdin given but stdin was empty" >&2; exit 2; }
+fi
+
 LEGACY_CONF=/etc/siaga/agent.conf
 NEW_CONF=/etc/cygnus/agent.conf
 
+# Three modes, decided by what is already on this machine.
+#
+#   enroll    nothing here yet; get a credential from the control plane
+#   migrate   a siaga-era install; carry its credential and state across
+#   upgrade   already enrolled as Cygnus; replace files, keep the identity
+#
+# upgrade exists because both alternatives are worse. If a second install
+# enrolled again, the host would get a NEW server_id and appear twice with
+# its history split, its observation window restarted and its baseline
+# rebuilt -- and re-running an install across a fleet, which is exactly what
+# you do after some hosts fail, would duplicate every host that succeeded.
+# If instead it simply refused, an agent could never be updated in place.
+#
+# So a re-run is a file-level upgrade, and is safe to repeat.
 MODE=enroll
-if [[ -f "$LEGACY_CONF" && ! -f "$NEW_CONF" ]]; then
+if [[ -f "$NEW_CONF" ]] && grep -qE '^[[:space:]]*server_id[[:space:]]*=' "$NEW_CONF" 2>/dev/null; then
+  MODE=upgrade
+elif [[ -f "$LEGACY_CONF" ]]; then
   MODE=migrate
 fi
 
@@ -76,6 +107,13 @@ if [[ "$MODE" == "migrate" && -n "$TOKEN" ]]; then
   echo "This host already has a siaga-era agent at $LEGACY_CONF." >&2
   echo "Migrating carries its existing credential across, so --token would" >&2
   echo "enrol it a second time under a new server_id. Re-run without it." >&2
+  exit 2
+fi
+if [[ "$MODE" == "upgrade" && -n "$TOKEN" ]]; then
+  echo "This host is already enrolled; $NEW_CONF has a server_id." >&2
+  echo "Upgrading in place keeps it. A token would enrol it a second time" >&2
+  echo "under a new server_id, so this refuses rather than quietly" >&2
+  echo "duplicating the host. Re-run without a token." >&2
   exit 2
 fi
 
@@ -188,17 +226,24 @@ if [[ -n "$CA_CERT" ]]; then
   fi
 fi
 
-if [[ "$MODE" == "migrate" ]]; then
+if [[ "$MODE" == "upgrade" ]]; then
+  echo
+  echo "=== Already enrolled. Upgrading files, keeping the identity. ==="
+  echo "    server_id, credential, baseline and executor settings untouched."
+elif [[ "$MODE" == "migrate" ]]; then
   echo
   echo "=== A siaga-era agent is installed here. Migrating in place. ==="
   echo
   "$PY" /opt/cygnus/cygnus_agent.py migrate
   chmod 0600 "$NEW_CONF"
 else
-  ENROLL_ARGS=(--endpoint "$ENDPOINT" --token "$TOKEN")
+  # Handed over on stdin, never as an argument: this runs on a box
+  # that may have other users, and `ps` would show them the token.
+  ENROLL_ARGS=(--endpoint "$ENDPOINT" --token-stdin)
   [[ -n "$FINGERPRINT" ]] && ENROLL_ARGS+=(--cert-fingerprint "$FINGERPRINT")
   [[ -n "$CA_CERT" ]] && ENROLL_ARGS+=(--ca-cert /etc/cygnus/ca.crt)
-  "$PY" /opt/cygnus/cygnus_agent.py enroll "${ENROLL_ARGS[@]}"
+  printf '%s\n' "$TOKEN" |
+    "$PY" /opt/cygnus/cygnus_agent.py enroll "${ENROLL_ARGS[@]}"
   chmod 0600 "$NEW_CONF"
 fi
 
@@ -254,6 +299,12 @@ echo
 echo "Done. Check in with:  journalctl -u cygnus-agent -n 50"
 echo "Config: /etc/cygnus/agent.conf    State: /var/lib/cygnus/state.db"
 echo "Actions this server accepts:  sudo /opt/cygnus/cygnus_executor.py list-actions"
+
+if [[ "$MODE" == "upgrade" ]]; then
+  echo
+  echo "Upgraded in place. This host kept its server_id, so its history and"
+  echo "baseline carried over and no new observation window was opened."
+fi
 
 if [[ "$MODE" == "migrate" ]]; then
   echo

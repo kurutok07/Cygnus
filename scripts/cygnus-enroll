@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+#
+# Install the Cygnus agent across a list of servers, in parallel, from your
+# own machine.
+#
+# WHY THIS RUNS ON YOUR WORKSTATION AND NOT ON THE CONTROL PLANE
+#
+# The obvious design is a button in the dashboard: paste a host list, the
+# control plane SSHes in and installs. It is also the design that undoes the
+# main security property of the whole system.
+#
+# Cygnus is built so that compromising the control plane does not hand an
+# attacker the fleet: agents dial out, the server holds no credential that
+# executes anything on a monitored host, and even an approved action is
+# limited to a fixed list the executor compiled in. The moment the control
+# plane holds an SSH key that opens forty servers as root, all of that is
+# decoration -- one box now owns the estate.
+#
+# So the SSH access used here is YOURS. It is the access you already have as
+# the administrator of these machines, from the machine you already
+# administer them from, using your existing agent and known_hosts. Nothing
+# is stored, and the control plane gains no ability it did not have.
+#
+# What the control plane does issue is an enrolment token, which is far
+# weaker: it lets a host register itself, and nothing else.
+#
+# USAGE
+#
+#   Mint a token in the dashboard (Settings -> Enrolment), then:
+#
+#     cygnus-enroll --endpoint https://cygnus.example.com \
+#                   --hosts hosts.txt
+#
+#   It reads the token from stdin, so pipe or paste it:
+#
+#     pbpaste | cygnus-enroll --endpoint ... --hosts hosts.txt
+#     cygnus-enroll --endpoint ... --hosts hosts.txt   # prompts, no echo
+#
+#   hosts.txt is one host per line. Blank lines and # comments are ignored.
+#
+#     --ssh-user NAME        default root
+#     --jobs N               how many at once, default 8
+#     --agent-dir DIR        default ../agent next to this script
+#     --contact "..."        shown in the login banner on each host
+#     --ca-cert FILE         control plane CA, copied to each host
+#     --interval 10min       collection interval
+#     --accept-new-hostkeys  trust hosts missing from known_hosts
+#     --dry-run              check reachability and sudo, install nothing
+
+set -euo pipefail
+
+ENDPOINT=""; HOSTS_FILE=""; SSH_USER="root"; JOBS=8
+CONTACT=""; CA_CERT=""; INTERVAL="10min"
+ACCEPT_NEW=0; DRY_RUN=0
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AGENT_DIR="$HERE/../agent"
+
+die() { printf '\nSTOPPED: %s\n' "$*" >&2; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --endpoint) ENDPOINT="${2:?}"; shift 2 ;;
+    --hosts) HOSTS_FILE="${2:?}"; shift 2 ;;
+    --ssh-user) SSH_USER="${2:?}"; shift 2 ;;
+    --jobs) JOBS="${2:?}"; shift 2 ;;
+    --agent-dir) AGENT_DIR="${2:?}"; shift 2 ;;
+    --contact) CONTACT="${2:?}"; shift 2 ;;
+    --ca-cert) CA_CERT="${2:?}"; shift 2 ;;
+    --interval) INTERVAL="${2:?}"; shift 2 ;;
+    --accept-new-hostkeys) ACCEPT_NEW=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+[[ -n "$ENDPOINT"   ]] || die "--endpoint is required"
+[[ -n "$HOSTS_FILE" ]] || die "--hosts is required"
+[[ -r "$HOSTS_FILE" ]] || die "cannot read $HOSTS_FILE"
+AGENT_DIR="$(cd "$AGENT_DIR" 2>/dev/null && pwd)" || die "no agent directory at $AGENT_DIR"
+for f in cygnus_agent.py cygnus_executor.py install.sh \
+         cygnus-agent.service cygnus-agent.timer \
+         cygnus-executor.service cygnus-executor.timer uninstall.sh; do
+  [[ -r "$AGENT_DIR/$f" ]] || die "$AGENT_DIR is missing $f"
+done
+[[ -z "$CA_CERT" || -r "$CA_CERT" ]] || die "cannot read $CA_CERT"
+
+mapfile -t HOSTS < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$HOSTS_FILE" | grep -v '^$')
+(( ${#HOSTS[@]} )) || die "no hosts in $HOSTS_FILE"
+
+# Unknown host keys are refused unless you say otherwise. On a first install
+# these machines may genuinely not be in known_hosts yet -- but "a key I have
+# not seen before" and "somebody is between me and this server" look
+# identical, and this command is about to hand over a token and run a script
+# as root. Opting in should be a decision, not a default.
+if (( ACCEPT_NEW )); then
+  HOSTKEY_OPT="accept-new"
+else
+  HOSTKEY_OPT="yes"
+fi
+
+SSH_OPTS=(
+  -o BatchMode=yes                       # never block on a password prompt
+  -o StrictHostKeyChecking="$HOSTKEY_OPT"
+  -o ConnectTimeout=10
+  -o LogLevel=ERROR
+)
+
+# ---------------------------------------------------------------------------
+# the token, which never becomes an argument
+# ---------------------------------------------------------------------------
+
+if [[ -t 0 ]]; then
+  read -r -s -p "Enrolment token (not echoed): " TOKEN
+  echo
+else
+  IFS= read -r TOKEN || true
+fi
+[[ -n "${TOKEN:-}" ]] || die "no enrolment token given"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+printf '%s\n' "Endpoint:   $ENDPOINT"
+printf '%s\n' "Hosts:      ${#HOSTS[@]} (as $SSH_USER, $JOBS at a time)"
+printf '%s\n' "Agent:      $AGENT_DIR"
+printf '%s\n' "Host keys:  $( ((ACCEPT_NEW)) && echo 'accept new' || echo 'must be known' )"
+(( DRY_RUN )) && printf '%s\n' "Mode:       DRY RUN, nothing will be installed"
+echo
+
+# ---------------------------------------------------------------------------
+# one host
+# ---------------------------------------------------------------------------
+
+enroll_one() {
+  local host="$1" log="$WORK/$1.log" rdir
+  rdir="/tmp/cygnus-install-$$"
+
+  {
+    echo "--- $host ---"
+    # sudo -n: fail rather than hang if this account needs a password. The
+    # whole run is BatchMode; a prompt nobody can see is a hang, not an error.
+    local SUDO=""
+    [[ "$SSH_USER" != "root" ]] && SUDO="sudo -n"
+
+    ssh -n "${SSH_OPTS[@]}" "$SSH_USER@$host" "$SUDO true" \
+      || { echo "cannot reach it, or $SSH_USER cannot sudo without a password"; exit 1; }
+    echo "reachable"
+
+    if (( DRY_RUN )); then
+      echo "dry run: would install to /opt/cygnus and enrol with $ENDPOINT"
+      exit 0
+    fi
+
+    ssh -n "${SSH_OPTS[@]}" "$SSH_USER@$host" "rm -rf $rdir && mkdir -m 700 -p $rdir" \
+      || { echo "could not create $rdir"; exit 1; }
+
+    # shellcheck disable=SC2086
+    scp "${SSH_OPTS[@]}" -q \
+        "$AGENT_DIR"/cygnus_agent.py "$AGENT_DIR"/cygnus_executor.py \
+        "$AGENT_DIR"/install.sh "$AGENT_DIR"/uninstall.sh \
+        "$AGENT_DIR"/cygnus-agent.service "$AGENT_DIR"/cygnus-agent.timer \
+        "$AGENT_DIR"/cygnus-executor.service "$AGENT_DIR"/cygnus-executor.timer \
+        "$SSH_USER@$host:$rdir/" \
+      || { echo "copy failed"; exit 1; }
+    [[ -n "$CA_CERT" ]] && scp "${SSH_OPTS[@]}" -q "$CA_CERT" "$SSH_USER@$host:$rdir/ca.crt"
+    echo "copied"
+
+    local args="--endpoint '$ENDPOINT' --token-stdin --interval '$INTERVAL'"
+    [[ -n "$CONTACT" ]] && args="$args --contact '$CONTACT'"
+    [[ -n "$CA_CERT" ]] && args="$args --ca-cert '$rdir/ca.crt'"
+
+    # The token goes over the pipe, not in the command. install.sh reads it
+    # from stdin and hands it to the agent the same way, so it is never in
+    # `ps` on this machine or on that one.
+    if printf '%s\n' "$TOKEN" \
+       | ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" \
+             "cd $rdir && chmod +x install.sh && $SUDO bash install.sh $args"; then
+      echo "INSTALLED"
+    else
+      echo "install.sh failed"
+      ssh -n "${SSH_OPTS[@]}" "$SSH_USER@$host" "rm -rf $rdir" >/dev/null 2>&1 || true
+      exit 1
+    fi
+    ssh -n "${SSH_OPTS[@]}" "$SSH_USER@$host" "rm -rf $rdir" >/dev/null 2>&1 || true
+  } >"$log" 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# fan out
+# ---------------------------------------------------------------------------
+
+declare -A STATUS=()
+running=0
+for host in "${HOSTS[@]}"; do
+  if (( running >= JOBS )); then
+    wait -n || true
+    running=$(( running - 1 ))
+  fi
+  enroll_one "$host" & STATUS["$host"]=$!
+  running=$(( running + 1 ))
+done
+wait || true
+
+# ---------------------------------------------------------------------------
+# report
+# ---------------------------------------------------------------------------
+
+ok=0; failed=()
+for host in "${HOSTS[@]}"; do
+  if grep -qE '^(INSTALLED|dry run)' "$WORK/$host.log" 2>/dev/null; then
+    printf '  ok      %s\n' "$host"
+    ok=$(( ok + 1 ))
+  else
+    printf '  FAILED  %s\n' "$host"
+    failed+=("$host")
+  fi
+done
+
+echo
+printf '%d of %d succeeded.\n' "$ok" "${#HOSTS[@]}"
+
+if (( ${#failed[@]} )); then
+  echo
+  echo "Failures, with the last few lines from each:"
+  for host in "${failed[@]}"; do
+    echo
+    echo "=== $host ==="
+    tail -n 6 "$WORK/$host.log" 2>/dev/null | sed 's/^/    /'
+  done
+  echo
+  echo "Fix those and re-run. Re-running over the WHOLE list is safe: a host"
+  echo "that already enrolled is upgraded in place, keeping its server_id,"
+  echo "rather than enrolling a second time and appearing twice."
+  exit 1
+fi
+
+if (( ! DRY_RUN )); then
+  echo
+  echo "They will appear on the fleet page within one collection interval."
+  echo "Each observes for CYGNUS_OBSERVATION_HOURS before anything is scored:"
+  echo "a baseline built on a host that is already compromised would record"
+  echo "the attacker as normal."
+fi

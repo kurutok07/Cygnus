@@ -563,3 +563,115 @@ def update_baseline(
         },
     )
     return {"ok": True, "state": body.state}
+
+
+# ---------------------------------------------------------------------------
+# enrolment tokens
+# ---------------------------------------------------------------------------
+#
+# There was no way to create one. The enrol endpoint consumed tokens and
+# nothing minted them, so onboarding a server meant an INSERT by hand against
+# production Postgres -- which is most of why installing agents hurt.
+#
+# Superadmin only, and deliberately not delegable: require_superadmin's own
+# docstring lists "issuing enrolment tokens" beside creating users and
+# rotating agent credentials. A token is enough to add a machine to the
+# fleet, so it is the same class of capability.
+
+ENROLL_TOKEN_MAX_TTL_HOURS = 168
+ENROLL_TOKEN_MAX_USES = 500
+
+
+class EnrollTokenRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    label: str = Field(min_length=1, max_length=120)
+    # A batch install needs one token for many hosts. Bounded so a typo
+    # cannot mint something that enrols the internet.
+    max_uses: int = Field(default=1, ge=1, le=ENROLL_TOKEN_MAX_USES)
+    # Short by default. The token is only needed for as long as the install
+    # run takes, and anyone holding it can add a server.
+    ttl_hours: int = Field(default=2, ge=1, le=ENROLL_TOKEN_MAX_TTL_HOURS)
+
+
+@router.post("/enrollment-tokens", status_code=201)
+def create_enrollment_token(
+    body: EnrollTokenRequest, user: dict = Depends(require_superadmin)
+) -> dict:
+    """
+    Mint an enrolment token and return it exactly once.
+
+    Only the hash is stored, like an invite: a database dump does not yield a
+    working token, and a lost one is re-minted rather than recovered.
+    """
+    token = secrets.token_urlsafe(32)
+    expires = datetime.now(timezone.utc) + timedelta(hours=body.ttl_hours)
+    with conn() as c:
+        row = c.execute(
+            "INSERT INTO enrollment_tokens(token_hash, created_by, expires_at,"
+            " label, max_uses) VALUES(%s,%s,%s,%s,%s) RETURNING id",
+            (sha256(token.encode()), user["id"], expires, body.label, body.max_uses),
+        ).fetchone()
+
+    audit.record(
+        "user", "enrollment_token.create", actor_id=str(user["id"]),
+        target_type="enrollment_token", target_id=str(row["id"]),
+        # The token itself is never written to the audit log. Its hash is in
+        # the table and that is the only copy that should survive this call.
+        detail={"label": body.label, "max_uses": body.max_uses,
+                "ttl_hours": body.ttl_hours},
+    )
+    return {
+        "id": str(row["id"]),
+        "token": token,
+        "label": body.label,
+        "max_uses": body.max_uses,
+        "expires_at": expires.isoformat(),
+        "note": (
+            "Shown once and not recoverable. Anyone holding it can add a "
+            "server to this fleet until it expires or is exhausted."
+        ),
+    }
+
+
+@router.get("/enrollment-tokens")
+def list_enrollment_tokens(user: dict = Depends(require_superadmin)) -> dict:
+    """Every token ever minted, minus the one thing that matters."""
+    rows = query(
+        "SELECT t.id, t.label, t.max_uses, t.use_count, t.created_at,"
+        " t.expires_at, t.used_at, u.email AS created_by,"
+        " (t.expires_at <= now()) AS expired,"
+        " (t.use_count >= t.max_uses) AS exhausted"
+        " FROM enrollment_tokens t LEFT JOIN users u ON u.id = t.created_by"
+        " ORDER BY t.created_at DESC LIMIT 200"
+    )
+    return {"tokens": [dict(r) for r in rows]}
+
+
+@router.post("/enrollment-tokens/{token_id}/revoke")
+def revoke_enrollment_token(
+    token_id: str, user: dict = Depends(require_superadmin)
+) -> dict:
+    """
+    Stop a token working, now.
+
+    Implemented by expiring it rather than by a revoked_at column, because
+    the enrol path already refuses anything past expires_at -- so there is
+    exactly one rule deciding whether a token is usable, and no way for a
+    second one to disagree with it.
+    """
+    row = one("SELECT id, expires_at FROM enrollment_tokens WHERE id = %s", (token_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="not found")
+
+    with conn() as c:
+        c.execute(
+            "UPDATE enrollment_tokens SET expires_at = now() "
+            "WHERE id = %s AND expires_at > now()",
+            (token_id,),
+        )
+    audit.record(
+        "user", "enrollment_token.revoke", actor_id=str(user["id"]),
+        target_type="enrollment_token", target_id=token_id,
+    )
+    return {"id": token_id, "revoked": True}
