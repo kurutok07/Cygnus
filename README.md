@@ -129,11 +129,14 @@ Mint a token, then install from **your own machine**. There is no UI for
 minting yet — it is the one piece of this still to build — so for now:
 
 ```sh
-curl -sk -X POST https://cygnus.example.com/api/v1/enrollment-tokens      -H 'content-type: application/json' -b "$COOKIE"      -d '{"label":"batch-1","max_uses":40,"ttl_hours":2}'
+curl -sk -X POST https://cygnus.example.com/api/v1/enrollment-tokens \
+     -H 'content-type: application/json' -b "$COOKIE" \
+     -d '{"label":"batch-1","max_uses":40,"ttl_hours":2}'
 ```
 
 ```sh
-cygnus-enroll --endpoint https://cygnus.example.com --hosts hosts.txt               --contact "Bintang <bintang@example.ac.id>"
+cygnus-enroll --endpoint https://cygnus.example.com --hosts hosts.txt \
+              --contact "Bintang <bintang@example.ac.id>"
 ```
 
 One host per line in `hosts.txt`; `#` comments and blanks ignored. It fans
