@@ -315,3 +315,52 @@ def test_the_server_advertises_what_it_accepts():
     from app.api.ingest import ACCEPTS
 
     assert "configs" in ACCEPTS
+
+
+# ---------------------------------------------------------------------------
+# symlinks into system-managed directories
+# ---------------------------------------------------------------------------
+
+
+@posix_only
+def test_resolv_conf_is_capturable_on_a_systemd_host():
+    """
+    /etc/resolv.conf is a symlink into /run on every systemd-resolved host,
+    which is most of them. Judging the resolved path against the capture
+    roots alone refused a path shipped in the defaults, on every server --
+    which is what test_no_capture_path_is_a_credential_file found.
+    """
+    assert ag.config_capture_refused(
+        "/run/systemd/resolve/stub-resolv.conf"
+    ) is None
+
+
+@posix_only
+def test_a_link_out_of_the_system_directories_is_still_refused(monkeypatch, tmp_path):
+    """
+    The exception is narrow, and this is what it must not become.
+
+    The symlink rule exists because somebody who can write into
+    /etc/nginx/conf.d can point a .conf at a file they cannot read and have
+    the agent -- which is root -- read it for them. Widening the resolved
+    path to "anywhere" would hand that back.
+    """
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    secret = tmp_path / "elsewhere.txt"
+    secret.write_text("not for you\n")
+    link = etc / "innocent.conf"
+    link.symlink_to(secret)
+
+    monkeypatch.setattr(ag, "CONFIG_ROOTS", (str(etc) + "/",))
+    assert ag.config_capture_refused(str(link)) is not None
+
+
+@posix_only
+def test_a_link_into_run_secrets_is_still_refused(monkeypatch, tmp_path):
+    """
+    /run is allowed as a link target so that resolv.conf works. /run also
+    holds secrets on container hosts, and the never-capture globs are
+    applied to the resolved path for exactly this case.
+    """
+    assert ag.config_capture_refused("/run/secrets/db_password") is not None

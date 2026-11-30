@@ -315,7 +315,10 @@ def api(host):
             " VALUES(%s,%s,%s,'debian','active')",
             (odd, f"cfg-odd-{TAG}", "odd"))
 
-    path = f"/etc/ssh/sshd_config.d/{TAG}.conf"
+    # Unique per test: `host` is function-scoped, so a shared path
+    # accumulates a host per test in the run and the drift counts
+    # climb with every one of them.
+    path = f"/etc/ssh/sshd_config.d/{TAG}-{uuid.uuid4().hex[:6]}.conf"
     _store(host, [_cf(path, SSHD_A)])
     _store(odd, [_cf(path, SSHD_B)])
 

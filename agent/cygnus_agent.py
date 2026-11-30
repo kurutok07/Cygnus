@@ -213,6 +213,22 @@ MAX_CONFIG_FILES = 80
 
 CONFIG_ROOTS = ("/etc/", "/usr/local/etc/")
 
+# Directories a config file in /etc may legitimately be a symlink INTO.
+#
+# /etc/resolv.conf is a link to /run/systemd/resolve/stub-resolv.conf on
+# every systemd-resolved host, which is most of them. Judging the resolved
+# path against CONFIG_ROOTS alone therefore refused a path shipped in the
+# defaults, on every server -- caught by the test that asserts no default
+# path is refused, which is the contradiction it was written to find.
+#
+# Narrow on purpose. The symlink check exists because somebody who can write
+# into /etc/nginx/conf.d can point a .conf at a file they cannot read and
+# have the agent, which is root, read it for them. That stays true for
+# everywhere except these system-managed directories, and the never-capture
+# globs below are still applied to the resolved path regardless -- so a link
+# into /run/secrets is still refused.
+CONFIG_LINK_TARGETS = ("/run/", "/var/run/", "/usr/lib/", "/lib/")
+
 # Never, whatever the config says.
 CONFIG_REFUSE_EXACT = frozenset({
     "/etc/shadow", "/etc/shadow-",
@@ -288,13 +304,17 @@ def config_capture_refused(path: str) -> str | None:
     except OSError:
         return "could not be resolved"
 
-    for p in candidates:
+    for i, p in enumerate(candidates):
         if p in CONFIG_REFUSE_EXACT:
             return f"{p} is never captured"
-        if not p.startswith(CONFIG_ROOTS):
+        # The configured path must be under a capture root. What it resolves
+        # to may additionally be under a system-managed directory, which is
+        # how /etc/resolv.conf works on a systemd host.
+        allowed = CONFIG_ROOTS if i == 0 else CONFIG_ROOTS + CONFIG_LINK_TARGETS
+        if not p.startswith(allowed):
             return (
                 f"{p} is outside the capture roots "
-                f"({', '.join(CONFIG_ROOTS)})"
+                f"({', '.join(allowed)})"
             )
         for pattern in CONFIG_REFUSE_GLOBS:
             if fnmatch.fnmatch(p, pattern):
