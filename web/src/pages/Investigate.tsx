@@ -6,6 +6,7 @@ import {
   EventPill,
   Hash,
   Loading,
+  ROLE_MEANING,
   Since,
   SeverityPill,
   StatusPill,
@@ -105,23 +106,6 @@ interface Pivot {
 }
 
 const TYPES = ["ip", "user", "sha256", "path", "port"] as const;
-
-/** What the role a value appeared in actually means, in words. */
-const ROLE_MEANING: Record<string, string> = {
-  exe_path: "ran from here",
-  exe_sha256: "this binary ran",
-  path: "this file changed",
-  sha256: "this file's contents",
-  sha256_before: "contents before the change",
-  sha256_after: "contents after the change",
-  content_sha256: "the cron entry's contents",
-  cwd: "a process sat here",
-  file_path: "the schedule lives here",
-  source_ip: "connected from here",
-  username: "acted as this user",
-  owner: "owns the schedule",
-  local_port: "listening here",
-};
 
 // ---------------------------------------------------------------------------
 // search

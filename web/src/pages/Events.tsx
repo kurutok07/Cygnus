@@ -1,6 +1,12 @@
 import { Fragment, useState } from "react";
 import { EventRow, Server, num, useApi } from "../api";
-import { ErrorBox, EventPill, Loading, Since } from "../components/bits";
+import {
+  ErrorBox,
+  EventPill,
+  Loading,
+  PayloadEntities,
+  Since,
+} from "../components/bits";
 
 interface EventsResponse {
   events: EventRow[];
@@ -35,6 +41,9 @@ function PayloadView({ payload }: { payload: Record<string, any> }) {
 
   return (
     <div>
+      {/* The pivotable values first, as links. Everything below them is the
+          same payload as text; this is the part somebody acts on. */}
+      <PayloadEntities payload={payload} />
       {notable.length > 0 && (
         <div className="row" style={{ flexWrap: "wrap", marginBottom: 8 }}>
           {notable.map(([k, v]) => (

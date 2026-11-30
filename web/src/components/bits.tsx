@@ -141,3 +141,81 @@ export function Hash({ value }: { value: string | null | undefined }) {
     </EntityLink>
   );
 }
+
+// ---------------------------------------------------------------------------
+// the entity-bearing payload keys
+// ---------------------------------------------------------------------------
+
+/**
+ * Which payload fields are values worth pivoting on, and what each one means.
+ *
+ * This mirrors event_entity_rows in migration 016, which is the single
+ * definition on the server side. The duplication is deliberate and the
+ * failure mode is mild: a key missing here is still extracted and still
+ * findable by search, it just does not become a link in a payload view. A
+ * key here that the server does not extract would link to a 404, which is
+ * why a backend test (test_entities.py) reads this list and compares it to
+ * the migration.
+ *
+ * The meanings matter more than they look. "exe_path" and "path" are both
+ * paths; one was executed and the other was written to, and a reader
+ * scanning a payload should not have to know the schema to tell them apart.
+ */
+export const ENTITY_KEYS: {
+  key: string;
+  type: "ip" | "user" | "sha256" | "path" | "port";
+  meaning: string;
+}[] = [
+  { key: "source_ip", type: "ip", meaning: "connected from here" },
+  { key: "username", type: "user", meaning: "acted as this user" },
+  { key: "owner", type: "user", meaning: "owns the schedule" },
+  { key: "exe_sha256", type: "sha256", meaning: "this binary ran" },
+  { key: "sha256", type: "sha256", meaning: "this file's contents" },
+  { key: "sha256_before", type: "sha256", meaning: "contents before the change" },
+  { key: "sha256_after", type: "sha256", meaning: "contents after the change" },
+  { key: "content_sha256", type: "sha256", meaning: "the cron entry's contents" },
+  { key: "exe_path", type: "path", meaning: "ran from here" },
+  { key: "path", type: "path", meaning: "this file changed" },
+  { key: "cwd", type: "path", meaning: "a process sat here" },
+  { key: "file_path", type: "path", meaning: "the schedule lives here" },
+  { key: "local_port", type: "port", meaning: "listening here" },
+];
+
+export const ROLE_MEANING: Record<string, string> = Object.fromEntries(
+  ENTITY_KEYS.map((e) => [e.key, e.meaning])
+);
+
+/**
+ * Every pivotable value in one event, as links.
+ *
+ * Put wherever a payload is shown. Reading an event, seeing an address and
+ * then retyping it into a search box is the step the entity layer exists to
+ * remove, and it is only removed if the value under the cursor is already a
+ * link.
+ */
+export function PayloadEntities({ payload }: { payload: Record<string, any> }) {
+  if (!payload) return null;
+  const found = ENTITY_KEYS.filter(
+    (e) => payload[e.key] !== null && payload[e.key] !== undefined &&
+           payload[e.key] !== ""
+  );
+  if (!found.length) return null;
+
+  return (
+    <div className="row" style={{ flexWrap: "wrap", gap: 10, marginBottom: 8 }}>
+      {found.map((e) => {
+        const raw = String(payload[e.key]);
+        return (
+          <span key={e.key} className="entity-chip" title={e.meaning}>
+            <span className="faint" style={{ fontSize: 10 }}>{e.meaning}</span>
+            <EntityLink type={e.type} value={raw}>
+              <span className="mono" style={{ fontSize: 12 }}>
+                {e.type === "sha256" ? raw.slice(0, 16) : raw}
+              </span>
+            </EntityLink>
+          </span>
+        );
+      })}
+    </div>
+  );
+}

@@ -692,3 +692,55 @@ def test_an_indicator_does_not_sight_itself(admin, fleet):
     r = admin.get("/api/v1/indicator-sightings")
     mine = [s for s in r.json()["sightings"] if s["value"] == HASH][0]
     assert f"ent-a-{TAG}" not in mine["hostnames"]
+
+
+# ---------------------------------------------------------------------------
+# the dashboard's copy of the key list
+# ---------------------------------------------------------------------------
+
+
+def test_the_dashboard_and_the_extractor_agree_on_the_entity_keys():
+    """
+    components/bits.tsx carries its own list of which payload fields are
+    pivotable, because the browser has the payload and no way to ask the
+    server which parts of it are entities.
+
+    The two failure directions are not equally bad, which is why this test
+    exists rather than a comment. A key the migration extracts and the
+    dashboard omits is a value that is still searchable but never a link --
+    mild, and invisible. A key the dashboard offers that the migration does
+    not extract is a link to a 404, and the reader concludes the value was
+    never seen anywhere, which is a wrong answer to the question this whole
+    phase is about.
+    """
+    bits = (ROOT / "web" / "src" / "components" / "bits.tsx").read_text(
+        encoding="utf-8"
+    )
+    block = bits.split("export const ENTITY_KEYS", 1)[1].split("];", 1)[0]
+    in_ui = {
+        (key, etype)
+        for key, etype in re.findall(
+            r'key:\s*"(\w+)",\s*type:\s*"(\w+)"', block
+        )
+    }
+    assert in_ui, "ENTITY_KEYS could not be parsed out of bits.tsx"
+
+    in_sql = {
+        (key, etype)
+        for etype, keys in _migration_keys().items()
+        for key in keys
+    }
+
+    offered_but_not_extracted = in_ui - in_sql
+    assert not offered_but_not_extracted, (
+        "bits.tsx offers payload keys the extractor does not know about, so "
+        "clicking one lands on 'never seen' for a value that is sitting in "
+        f"the events table: {sorted(offered_but_not_extracted)}"
+    )
+
+    extracted_but_not_offered = in_sql - in_ui
+    assert not extracted_but_not_offered, (
+        "the extractor knows about payload keys the dashboard will not link: "
+        f"{sorted(extracted_but_not_offered)}. Harmless but pointless -- add "
+        "them to ENTITY_KEYS with a meaning."
+    )

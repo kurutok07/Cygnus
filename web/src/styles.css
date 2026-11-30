@@ -763,3 +763,17 @@ button.active {
 /* The timeline stacks two rows of filters. Without this they share a line,
  * because .filters is a flex row. */
 .filters .filter-line { flex: 1 0 100%; }
+
+/* A labelled, pivotable value inside a payload. The label sits above rather
+ * than beside, because "ran from here" next to a long path wraps into the
+ * path and stops reading as a label. */
+.entity-chip {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  max-width: 100%;
+  overflow: hidden;
+}

@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import { Server, api, navigate, useApi, useAuth, useLive } from "../api";
-import { ErrorBox, EventPill, Loading, SeverityPill, Since } from "../components/bits";
+import {
+  ErrorBox,
+  EventPill,
+  Loading,
+  PayloadEntities,
+  SeverityPill,
+  Since,
+} from "../components/bits";
 import { AnalysisPanel } from "../components/AnalysisPanel";
 import { ReportPanel } from "./Reports";
 import { PromoteToKnowledge } from "./Knowledge";
@@ -730,6 +737,67 @@ interface Detail extends Incident {
   }[];
 }
 
+/**
+ * The investigations this incident is part of.
+ *
+ * The reason a case is worth keeping. Somebody opening one of its nine
+ * incidents a month later is told, here, that it was never a lone event --
+ * and given the link to what was already worked out. Without this the case
+ * object exists and nobody reading an incident ever finds it.
+ *
+ * Silent when there are none, and silent on an error: this is context, and a
+ * red box about cases on top of an incident somebody is trying to read is
+ * worse than its absence.
+ */
+function PartOfCases({ incidentId }: { incidentId: string }) {
+  const { data, error } = useApi<{
+    cases: {
+      id: string;
+      title: string;
+      status: string;
+      severity: string;
+      rationale: string | null;
+      incident_count: number;
+    }[];
+  }>(`/incidents/${incidentId}/cases`, [incidentId]);
+
+  if (error || !data?.cases?.length) return null;
+
+  return (
+    <div className="card mt">
+      <div className="label" style={{ marginBottom: 10 }}>
+        Part of {data.cases.length === 1 ? "an investigation" : "investigations"}
+      </div>
+      {data.cases.map((c) => (
+        <div key={c.id} className="notice" style={{ marginBottom: 8 }}>
+          <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+            <a
+              href={`/cases/${c.id}`}
+              onClick={(e) => {
+                e.preventDefault();
+                navigate(`/cases/${c.id}`);
+              }}
+            >
+              <strong>{c.title}</strong>
+            </a>
+            <SeverityPill severity={c.severity} />
+            <span className="pill neutral">{c.status}</span>
+            <span className="spacer" />
+            <span className="faint" style={{ fontSize: 12 }}>
+              {c.incident_count} incident{c.incident_count === 1 ? "" : "s"}
+            </span>
+          </div>
+          {c.rationale && (
+            <div className="dim" style={{ marginTop: 4, fontSize: 12 }}>
+              Attached because: {c.rationale}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function IncidentDetail({ id }: { id: string }) {
   const live = useLive();
   const [preset, setPreset] = useState<{ status: string; note: string } | null>(null);
@@ -833,6 +901,8 @@ export function IncidentDetail({ id }: { id: string }) {
 
       <PromoteToKnowledge incidentId={id} />
 
+      <PartOfCases incidentId={id} />
+
       <div className="card mt">
         <div className="label" style={{ marginBottom: 10 }}>
           Evidence ({data.events.length} events)
@@ -851,7 +921,16 @@ export function IncidentDetail({ id }: { id: string }) {
                 <tr key={e.id}>
                   <td className="dim"><Since iso={e.observed_at} /></td>
                   <td><EventPill type={e.event_type} /></td>
-                  <td className="mono trunc" title={e.subject}>{e.subject}</td>
+                  <td>
+                    <div className="mono trunc" title={e.subject}>
+                      {e.subject}
+                    </div>
+                    {/* The whole point of evidence is the next question it
+                        raises: where else has this address been, what else
+                        ran this binary. Those were strings on this page
+                        until the entity layer existed. */}
+                    <PayloadEntities payload={e.payload} />
+                  </td>
                 </tr>
               ))}
             </tbody>
