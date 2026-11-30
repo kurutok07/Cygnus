@@ -55,6 +55,9 @@ KINDS = (
     "action_finished",
     "analyst_action",
     "server_enrolled",
+    # Only reachable with case_id: a case note belongs to a case and to no
+    # server, so there is nothing for it to appear beside in a fleet stream.
+    "case_note",
 )
 
 # Without a window this becomes a sort over every event ever collected. A day
@@ -67,7 +70,8 @@ DEFAULT_WINDOW = timedelta(hours=24)
 MAX_SPAN = timedelta(days=92)
 
 
-def _parse(name: str, raw: str | None) -> datetime | None:
+def parse_timestamp(name: str, raw: str | None) -> datetime | None:
+    """Shared with cases.py, which records when a note's subject happened."""
     if raw is None:
         return None
     try:
@@ -90,6 +94,7 @@ def fleet_timeline(
     event_type: str | None = None,
     entity_type: str | None = None,
     value: str | None = Query(default=None, max_length=4096),
+    case_id: str | None = None,
     since: str | None = None,
     until: str | None = None,
     before_at: str | None = None,
@@ -106,6 +111,13 @@ def fleet_timeline(
     is given the default window becomes unbounded: the point of asking about
     a value is its whole history, and the entity index bounds the scan
     instead of the clock.
+
+    case_id does the same for an investigation: the case's incidents, the
+    events attached to them, the events matching any value the case has
+    pinned -- including ones no incident has picked up yet, which is where
+    the next affected host turns up first -- plus the jobs, the recorded
+    actions and the case's own notes. One request, one ordered account of an
+    intrusion across however many hosts it touched.
     """
     ids = visible_servers(user, "incidents", "read")
     if not ids:
@@ -134,10 +146,47 @@ def fleet_timeline(
             status_code=400,
             detail=f"unknown kinds: {', '.join(sorted(unknown))}",
         )
+    if "case_note" in want and not case_id:
+        raise HTTPException(
+            status_code=400,
+            detail="the case_note kind needs a case_id",
+        )
+    if not case_id:
+        want.discard("case_note")
+
+    if case_id:
+        # Imported here, not at module scope: cases.py imports
+        # parse_timestamp from this module, so a top-level import would be a
+        # cycle. The rule it enforces -- a case is visible only to someone
+        # who can see every server it touches, because its title and summary
+        # are prose naming hosts -- belongs to cases.py and is not restated
+        # here.
+        from .cases import readable_case
+
+        readable_case(case_id, user)
+
+    # A case restricts a branch to the things that belong to it. Events are
+    # the interesting one: an event counts if an incident of the case owns
+    # it, OR if it matches a value the case pinned. The second half is the
+    # point -- it is how a case shows you the host nobody has filed an
+    # incident for yet.
+    EVENT_IN_CASE = (
+        " AND (EXISTS (SELECT 1 FROM case_incidents ci"
+        "   JOIN incident_events ie ON ie.incident_id = ci.incident_id"
+        "   WHERE ci.case_id = %s AND ie.event_id = e.id)"
+        " OR EXISTS (SELECT 1 FROM case_entities ce"
+        "   JOIN event_entities ce_ee ON ce_ee.entity_type = ce.entity_type"
+        "     AND ce_ee.value = ce.value"
+        "   WHERE ce.case_id = %s AND ce_ee.event_id = e.id))"
+    )
+    IN_CASE = (
+        " AND EXISTS (SELECT 1 FROM case_incidents ci"
+        "   WHERE ci.case_id = %s AND ci.incident_id = %s)"
+    )
 
     now = datetime.now(timezone.utc)
-    frm = _parse("since", since)
-    to = _parse("until", until) or now
+    frm = parse_timestamp("since", since)
+    to = parse_timestamp("until", until) or now
     if frm is None:
         # Unbounded only when an entity pins the scan down.
         frm = None if entity_type else to - DEFAULT_WINDOW
@@ -214,6 +263,9 @@ def fleet_timeline(
         if event_type:
             sql += " AND e.event_type = %s"
             params.append(event_type)
+        if case_id:
+            sql += EVENT_IN_CASE
+            params += [case_id, case_id]
         add(sql, params)
 
     # -----------------------------------------------------------------------
@@ -256,6 +308,9 @@ def fleet_timeline(
                 " AND ee.entity_type = %s AND ee.value = %s)"
             )
             params += [entity_type, value]
+        if case_id:
+            sql += IN_CASE.replace("ci.incident_id = %s", "ci.incident_id = i.id")
+            params.append(case_id)
         add(sql, params)
 
     # -----------------------------------------------------------------------
@@ -296,6 +351,10 @@ def fleet_timeline(
                 " AND ee.entity_type = %s AND ee.value = %s)"
             )
             params += [entity_type, value]
+        if case_id:
+            sql += IN_CASE.replace(
+                "ci.incident_id = %s", "ci.incident_id = j.incident_id")
+            params.append(case_id)
         add(sql, params)
 
     # -----------------------------------------------------------------------
@@ -325,7 +384,33 @@ def fleet_timeline(
                 " AND ee.entity_type = %s AND ee.value = %s)"
             )
             params += [entity_type, value]
+        if case_id:
+            sql += IN_CASE.replace(
+                "ci.incident_id = %s", "ci.incident_id = f.incident_id")
+            params.append(case_id)
         add(sql, params)
+
+    # -----------------------------------------------------------------------
+    # the case's own notes
+    # -----------------------------------------------------------------------
+    #
+    # A note with no occurred_at makes no claim about when its subject
+    # happened, so it has no place on a timeline; it is on the case page
+    # instead. Defaulting it to created_at would put "rang the network team"
+    # at the moment somebody typed it up, which is usually hours out and
+    # always a fabrication.
+    if "case_note" in want:
+        add(
+            "SELECT n.occurred_at AS at, 'case_note' AS kind, n.id::text AS id,"
+            " NULL::uuid AS server_id, NULL::uuid AS incident_id,"
+            " n.body AS title, n.author_label AS detail,"
+            " NULL::text AS severity, NULL::text AS subkind,"
+            " NULL::text AS event_type, NULL::jsonb AS payload"
+            " FROM case_notes n WHERE n.case_id = %s"
+            " AND n.occurred_at IS NOT NULL"
+            " AND n.occurred_at >= %s AND n.occurred_at <= %s",
+            [case_id, lower, to],
+        )
 
     # -----------------------------------------------------------------------
     # hosts joining
@@ -334,7 +419,7 @@ def fleet_timeline(
     # Dropped entirely under an entity filter: a host joining the fleet is
     # not part of any value's story, and including it would put an unrelated
     # row in the middle of a narrow answer.
-    if "server_enrolled" in want and not entity_type:
+    if "server_enrolled" in want and not entity_type and not case_id:
         add(
             "SELECT s.created_at AS at, 'server_enrolled' AS kind,"
             " s.id::text AS id, s.id AS server_id, NULL::uuid AS incident_id,"
@@ -362,9 +447,14 @@ def fleet_timeline(
         params += p
 
     merged = " UNION ALL ".join(sql for sql, _ in branches)
+    # LEFT JOIN, because a case note belongs to no server. Every other
+    # branch has one, and the field-placement test checks each branch's
+    # hostname, so a branch that lost its server_id would still be caught --
+    # it would come back with a null hostname instead of silently vanishing,
+    # which is the better of the two failures.
     outer = (
         "SELECT t.*, s.hostname, s.display_name FROM (" + merged + ") t"
-        " JOIN servers s ON s.id = t.server_id"
+        " LEFT JOIN servers s ON s.id = t.server_id"
     )
     if before_at:
         if not (before_kind and before_id):
@@ -373,7 +463,7 @@ def fleet_timeline(
                 detail="before_at, before_kind and before_id must be given together",
             )
         outer += " WHERE (t.at, t.kind, t.id) < (%s, %s, %s)"
-        params += [_parse("before_at", before_at), before_kind, before_id]
+        params += [parse_timestamp("before_at", before_at), before_kind, before_id]
     outer += " ORDER BY t.at DESC, t.kind DESC, t.id DESC LIMIT %s"
     params.append(limit)
 
@@ -384,7 +474,7 @@ def fleet_timeline(
             "at": r["at"].isoformat(),
             "kind": r["kind"],
             "id": r["id"],
-            "server_id": str(r["server_id"]),
+            "server_id": str(r["server_id"]) if r["server_id"] else None,
             "hostname": r["hostname"],
             "display_name": r["display_name"],
             "incident_id": str(r["incident_id"]) if r["incident_id"] else None,
