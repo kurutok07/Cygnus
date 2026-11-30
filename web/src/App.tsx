@@ -10,6 +10,9 @@ import { Incidents, IncidentDetail } from "./pages/Incidents";
 import { Settings } from "./pages/Settings";
 import { Users, Activate } from "./pages/Users";
 import { Jobs } from "./components/ActionsPanel";
+import { Investigate } from "./pages/Investigate";
+import { Timeline } from "./pages/Timeline";
+import { Cases, CaseDetail } from "./pages/Cases";
 
 // ---------------------------------------------------------------------------
 // toasts
@@ -266,6 +269,10 @@ function Shell() {
   else if (path === "/fleet") page = <Fleet />;
   else if (path.startsWith("/servers/")) page = <ServerDetail id={path.split("/")[2]} />;
   else if (path === "/events") page = <Events />;
+  else if (path === "/investigate") page = <Investigate />;
+  else if (path === "/timeline") page = <Timeline />;
+  else if (path === "/cases") page = <Cases />;
+  else if (path.startsWith("/cases/")) page = <CaseDetail id={path.split("/")[2]} />;
   else if (path === "/incidents") page = <Incidents />;
   else if (path.startsWith("/incidents/")) page = <IncidentDetail id={path.split("/")[2]} />;
   else if (path === "/reports") page = <Reports />;
@@ -295,6 +302,15 @@ function Shell() {
           <NavLink to="/map">Fleet map</NavLink>
           <NavLink to="/fleet">Fleet</NavLink>
           <NavLink to="/events">Events</NavLink>
+
+          <div className="nav-section">Investigate</div>
+          {/* First in this group because it is where an investigation starts:
+              a value, not a host. The order of these three is the order the
+              work actually happens in -- find the value, see it everywhere,
+              then put the pieces in one order. */}
+          <NavLink to="/investigate">Investigate</NavLink>
+          <NavLink to="/timeline">Timeline</NavLink>
+          <NavLink to="/cases">Cases</NavLink>
 
           <div className="nav-section">Analysis</div>
           <NavLink to="/incidents">Incidents</NavLink>

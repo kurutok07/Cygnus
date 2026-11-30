@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Server, api, navigate, useApi, useAuth, useLive } from "../api";
-import { ErrorBox, EventPill, Loading, Since } from "../components/bits";
+import { ErrorBox, EventPill, Loading, SeverityPill, Since } from "../components/bits";
 import { AnalysisPanel } from "../components/AnalysisPanel";
 import { ReportPanel } from "./Reports";
 import { PromoteToKnowledge } from "./Knowledge";
@@ -387,15 +387,6 @@ function StatusCell({ incident }: { incident: Incident }) {
       </div>
     </div>
   );
-}
-
-function SeverityPill({ severity }: { severity: string }) {
-  const cls =
-    severity === "critical" || severity === "high" ? "bad"
-    : severity === "medium" ? "warn"
-    : severity === "low" ? "info"
-    : "neutral";
-  return <span className={`pill ${cls}`}>{severity}</span>;
 }
 
 const SEVERITIES = ["critical", "high", "medium", "low", "info"];

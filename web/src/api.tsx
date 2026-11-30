@@ -239,9 +239,42 @@ export function useRoute() {
 }
 
 export function navigate(to: string) {
-  if (window.location.pathname === to) return;
+  // Compared against pathname AND search, not pathname alone.
+  //
+  // The investigation pages carry their subject in the query string --
+  // /investigate?entity_type=path&value=/var/www/.x -- because a path in a
+  // path segment needs double-encoding and is unreadable in a link somebody
+  // pastes into a ticket. With the old comparison, navigating from
+  // /incidents?bucket=open back to /incidents was a no-op, so a filter could
+  // not be cleared.
+  if (window.location.pathname + window.location.search === to) return;
   window.history.pushState({}, "", to);
   window.dispatchEvent(new Event("cygnus:navigate"));
+}
+
+/**
+ * The query string, as a URLSearchParams that re-renders when it changes.
+ *
+ * useRoute tracks pathname only, so a page whose subject lives in the query
+ * string would not re-render when the subject changed: setPath would be
+ * handed the same value and React would correctly bail out. Deliberately a
+ * second hook rather than widening useRoute, whose return value every
+ * NavLink's active state is computed from.
+ */
+export function useSearch() {
+  const [search, setSearch] = useState(window.location.search);
+
+  useEffect(() => {
+    const onPop = () => setSearch(window.location.search);
+    window.addEventListener("popstate", onPop);
+    window.addEventListener("cygnus:navigate", onPop as any);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("cygnus:navigate", onPop as any);
+    };
+  }, []);
+
+  return new URLSearchParams(search);
 }
 
 // ---------------------------------------------------------------------------

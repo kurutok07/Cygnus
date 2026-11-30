@@ -55,3 +55,8 @@ state.db
 # Timestamped copies next to the original. Superseded by git; the ones that
 # existed at import are in the first commit if you ever need them back.
 *.bak-*
+
+# local preview against a stub API; never part of a deployment
+web/vite.preview.config.ts
+# points at the gitignored preview config above; local only
+.claude/launch.json

@@ -1,4 +1,4 @@
-import { ago } from "../api";
+import { ago, navigate } from "../api";
 
 export function StatusPill({ status }: { status: string }) {
   const cls =
@@ -16,6 +16,15 @@ export function TrustPill({ trust }: { trust: string }) {
     : trust === "provisional" ? "warn"
     : "bad";
   return <span className={`pill ${cls}`}>{trust}</span>;
+}
+
+export function SeverityPill({ severity }: { severity: string }) {
+  const cls =
+    severity === "critical" || severity === "high" ? "bad"
+    : severity === "medium" ? "warn"
+    : severity === "low" ? "info"
+    : "neutral";
+  return <span className={`pill ${cls}`}>{severity}</span>;
 }
 
 export function EventPill({ type }: { type: string }) {
@@ -75,5 +84,60 @@ export function NotBuilt({
         <span className="pill neutral">planned for {phase}</span>
       </p>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// pivoting on a value
+// ---------------------------------------------------------------------------
+
+/**
+ * Makes a value in any table clickable, landing on everywhere else it appears.
+ *
+ * This is the whole investigation loop in one component, and it belongs in the
+ * shared bits rather than on the investigation page: the pivot is only worth
+ * having if you can reach it from the row you are already looking at. Reading
+ * an event, seeing an address, and having to retype it into a search box is
+ * the manual step this phase exists to remove.
+ *
+ * The value goes in the query string, not a path segment. Paths are entities,
+ * so /investigate/path//var/www/.x would need double-encoding and would be
+ * unreadable in a link pasted into a ticket.
+ */
+export function EntityLink({
+  type,
+  value,
+  children,
+  title,
+}: {
+  type: "ip" | "user" | "sha256" | "path" | "port";
+  value: string | null | undefined;
+  children?: any;
+  title?: string;
+}) {
+  if (!value) return <span className="faint">—</span>;
+  const to = `/investigate?entity_type=${type}&value=${encodeURIComponent(value)}`;
+  return (
+    <a
+      href={to}
+      className="entity-link"
+      title={title || `Everywhere this ${type} appears`}
+      onClick={(e) => {
+        e.preventDefault();
+        navigate(to);
+      }}
+    >
+      {children || value}
+    </a>
+  );
+}
+
+/** A short hash, with the whole thing on hover and in the pivot link. */
+export function Hash({ value }: { value: string | null | undefined }) {
+  if (!value) return <span className="faint">—</span>;
+  return (
+    <EntityLink type="sha256" value={value}>
+      <code className="mono">{value.slice(0, 12)}</code>
+    </EntityLink>
   );
 }
