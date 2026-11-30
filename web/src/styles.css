@@ -777,3 +777,29 @@ button.active {
   max-width: 100%;
   overflow: hidden;
 }
+
+/* ---------- config diffs ---------- */
+
+/*
+ * A unified diff. Monospace and per-line colour, with the colour on a
+ * background rather than the text: a diff is read by scanning the left edge
+ * for + and -, and colouring the glyphs makes a long removed line shout
+ * louder than a short added one.
+ */
+.diff {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 10px 0;
+  margin: 0;
+  overflow-x: auto;
+  white-space: pre;
+}
+.diff > div { padding: 0 12px; }
+.diff .d-add { background: rgba(70, 200, 120, 0.12); }
+.diff .d-del { background: rgba(240, 90, 90, 0.12); }
+.diff .d-hunk { color: var(--fg-dim); background: rgba(255, 255, 255, 0.03); }
+.diff .d-file { color: var(--fg-dim); }

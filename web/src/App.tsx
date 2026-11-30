@@ -13,6 +13,7 @@ import { Jobs } from "./components/ActionsPanel";
 import { Investigate } from "./pages/Investigate";
 import { Timeline } from "./pages/Timeline";
 import { Cases, CaseDetail } from "./pages/Cases";
+import { Configs } from "./pages/Configs";
 
 // ---------------------------------------------------------------------------
 // toasts
@@ -271,6 +272,7 @@ function Shell() {
   else if (path === "/events") page = <Events />;
   else if (path === "/investigate") page = <Investigate />;
   else if (path === "/timeline") page = <Timeline />;
+  else if (path === "/config") page = <Configs />;
   else if (path === "/cases") page = <Cases />;
   else if (path.startsWith("/cases/")) page = <CaseDetail id={path.split("/")[2]} />;
   else if (path === "/incidents") page = <Incidents />;
@@ -311,6 +313,7 @@ function Shell() {
           <NavLink to="/investigate">Investigate</NavLink>
           <NavLink to="/timeline">Timeline</NavLink>
           <NavLink to="/cases">Cases</NavLink>
+          <NavLink to="/config">Configuration</NavLink>
 
           <div className="nav-section">Analysis</div>
           <NavLink to="/incidents">Incidents</NavLink>

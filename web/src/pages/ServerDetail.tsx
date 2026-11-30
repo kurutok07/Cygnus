@@ -1,4 +1,5 @@
 import { navigate, num, useApi } from "../api";
+import { HostConfigs } from "./Configs";
 import { Can } from "../App";
 import { ErrorBox, Loading, Since, StatusPill, TrustPill } from "../components/bits";
 import { BaselinePanel } from "../components/BaselinePanel";
@@ -123,6 +124,11 @@ export function ServerDetail({ id }: { id: string }) {
           </table>
         </div>
       </div>
+
+      {/* Before the raw events, because "what does this box permit" is
+          usually the question somebody arrived with, and the event list
+          answers "what did it do". */}
+      <HostConfigs serverId={id} />
 
       <Events serverId={id} />
 

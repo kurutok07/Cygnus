@@ -6,9 +6,9 @@ each host, scores it against a baseline of what is normal *on that host*,
 clusters what survives into incidents, and optionally asks an LLM for a
 second opinion before a human decides.
 
-Built to answer two questions faster than SSH can: **what changed on these
-servers, and does it matter?** — and, once something does matter, **where
-else?**
+Built to answer three questions faster than SSH can: **what changed on these
+servers, and does it matter?** — once something does matter, **where else?**
+— and, for a config file, **what did it actually say before?**
 
 ## Design commitments
 
@@ -124,6 +124,93 @@ afterwards — the pivot degrades to "no history yet" rather than breaking.
 016 also creates a `pg_trgm` GIN index on `event_entities.value`, for searching
 by fragment. It will be the largest index on the table; the extension is in
 every stock contrib build, including the alpine image this deploys on.
+
+## Configuration
+
+The file-integrity watcher reports that `/etc/ssh/sshd_config` changed. It
+cannot report that `PermitRootLogin` went from `no` to `yes`, because a hash
+is all it sends — so a package upgrade reflowing comments and somebody
+opening root login are the same 30-point event, and telling them apart means
+SSHing in to read the file.
+
+Captured config files close that. Content is addressed by hash in
+`config_blobs` and referenced by `config_snapshots`, one row per change
+rather than per collection, so forty hosts running the same `nginx.conf`
+store it once — and "which host disagrees?" is a `GROUP BY` instead of forty
+text comparisons.
+
+### The watch list and the capture list are not the same list
+
+This is the safety rule, and it is the reason the agent has a second list
+rather than reusing `watch_paths`.
+
+`/etc/shadow` is watched for integrity, because a change to it is worth
+knowing about. It must never be captured. Reusing the watch list — which is
+right there, and already covers `/etc` — would ship every password hash,
+`authorized_keys` and `wp-config.php` on the fleet into one database, and
+turn a compromise of the control plane into a compromise of every monitored
+host.
+
+So capture is confined to `/etc` and `/usr/local/etc` **by construction**,
+with a never-capture list on top for key material and credential stores. The
+rules are applied to the resolved path as well as the configured one: anyone
+who can write into `/etc/nginx/conf.d` can point a `.conf` at a file they
+cannot read and have the agent, which runs as root, read it for them. A
+symlink may land in `/run`, `/var/run`, `/usr/lib` or `/lib` — `resolv.conf`
+is a link into `/run` on every systemd host — and nowhere else.
+
+None of it is configurable. An operator can add a path. An operator cannot
+make the agent send `/etc/shadow`.
+
+### Redaction keeps the diff useful
+
+Values of secret-looking directives are replaced before the file leaves the
+host, with a marker carrying an eight-hex digest of the value. The digest is
+the point: without it, redacting both sides of a diff produces identical
+text, and "the credential changed and nobody said so" — the one config
+change an operator most wants to see — becomes invisible.
+
+`ssl_certificate_key` is deliberately **not** redacted. It names a path, the
+path is not the key, and over-redaction destroys what the diff is for.
+
+### Scoring what changed, not that it changed
+
+`triage/config_diff.py` compares the meaningful lines, so comments,
+whitespace and blank lines produce nothing at all. sshd directives are read
+with direction:
+
+| change | weight |
+| --- | --- |
+| `PermitEmptyPasswords` → `yes` | 60 |
+| `PermitRootLogin` → `yes` | 45 |
+| `NOPASSWD:` added to sudoers | 40 |
+| `PasswordAuthentication` → `yes` | 25 |
+| `PermitRootLogin` → `no` | 0, recorded as context |
+| comments only | nothing |
+| a change no rule recognises | 5, and says so |
+
+A rule that pages somebody for hardening a box is a rule that gets switched
+off, taking the useful direction with it — so tightening a setting is
+recorded at zero rather than dropped, because "this was turned off on
+Tuesday" is what somebody wants next week.
+
+When no diff is available — the file is not captured, or this is its first
+capture — the old flat score still applies. A hash really is all that is
+known then.
+
+### Upgrade order does not matter
+
+`Collection` forbids unknown keys, so an agent newer than its control plane
+that sent `configs` would have every collection rejected with a 422 and
+discarded *while reporting success*. That happened here in 0.4.1 with a
+health field: the agent said it had shipped, the control plane had nothing,
+and the fleet page showed a host reporting normally.
+
+So the ingest response advertises what it accepts, and the agent sends
+nothing optional until it has been told. Upgrading in either order costs one
+collection interval of config data rather than a fleet going quiet. If the
+Configuration page stays empty after an upgrade, the thing to check is
+whether the agents have reported since.
 
 ## Migrating a siaga-era host
 
