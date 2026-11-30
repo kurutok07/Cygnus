@@ -6,8 +6,9 @@ each host, scores it against a baseline of what is normal *on that host*,
 clusters what survives into incidents, and optionally asks an LLM for a
 second opinion before a human decides.
 
-Built to answer one question faster than SSH can: **what changed on these
-servers, and does it matter?**
+Built to answer two questions faster than SSH can: **what changed on these
+servers, and does it matter?** — and, once something does matter, **where
+else?**
 
 ## Design commitments
 
@@ -53,6 +54,76 @@ web/            React dashboard
 offline/        rebuild path for hosts that cannot reach a registry
 local-fixtures/ real host recordings — NOT in git, see below
 ```
+
+## Investigating
+
+Everything above is per-host. An intrusion is not.
+
+`event_entities` is derived from every event's payload on ingest: the
+addresses, usernames, hashes, paths and ports it mentions, each kept with the
+payload key it came from. The key is the half that matters — `/tmp/x` seen as
+`exe_path` was executed, seen as `path` was written to, seen as `cwd` was sat
+in — so the UI reports "ran from here" rather than making you know the schema.
+
+Which keys count is defined exactly once, as the SQL function
+`event_entity_rows` in migration 016. Ingest calls it and so did the backfill.
+Two tests read `schemas/events.py` by its type annotations and fail if a
+`Sha256` or `Path` field exists that extraction does not know about; a third
+compares the list against the dashboard's copy in `web/src/components/bits.tsx`.
+A pivot that is quietly incomplete is worse than none, because it gets
+believed.
+
+That buys three things:
+
+- **`/entity`** — one value, every host you can read, all of time. With the
+  roles it appeared in, the incidents it touches, and whether anybody already
+  wrote it down as an indicator.
+- **`/indicator-sightings`** — indicators recorded by hand during earlier
+  investigations, found in events that are *not* part of the incident they
+  came from. The second appearance of a known indicator is never a false
+  positive, so this is the first thing the Investigate page shows.
+- **`/timeline`** — seven sources in one order: observations, incidents
+  opening and being examined and closing, containment jobs going out and
+  coming back, actions a person recorded, hosts joining. Derived, not a table,
+  so it cannot drift from the facts. Give it a value and it becomes "this
+  address, across the fleet, with the response alongside".
+
+### Cases
+
+`incidents.server_id` is `NOT NULL` and should be. A case is the object that
+says nine incidents on nine hosts are one event, carries the working notes,
+and pins the values the investigation is about.
+
+Pinned values are deliberately *not* a foreign key into `event_entities`: a
+hash from somebody else's advisory is worth watching for before it has ever
+been seen here, and the case's timeline then reaches events no incident has
+picked up — which is where the next affected host shows up first. The case
+page says so directly when a pinned value appears on more hosts than the case
+covers.
+
+Severity is set by a person, with the worst member incident's severity shown
+beside it. Nine mediums on nine hosts is not a medium problem.
+
+A case is visible only to someone who can see **every** server it touches,
+which is stricter than the rest of the API. Its title and summary are prose
+written by somebody looking at the whole estate, and prose cannot be filtered
+to a subset.
+
+Cases are governed by the `incidents` permission resource rather than one of
+their own, because they contain nothing a reader of those incidents cannot
+already see.
+
+### Operational notes
+
+Migration 016 backfills `event_entities` from every existing event, in batches
+of ten thousand, inside the upgrade transaction. `events` holds diffs rather
+than raw logs, so that is seconds to minutes on a real fleet. If it ever grows
+too slow to sit inside an upgrade, ship the table empty and rebuild it
+afterwards — the pivot degrades to "no history yet" rather than breaking.
+
+016 also creates a `pg_trgm` GIN index on `event_entities.value`, for searching
+by fragment. It will be the largest index on the table; the extension is in
+every stock contrib build, including the alpine image this deploys on.
 
 ## Migrating a siaga-era host
 
