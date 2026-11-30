@@ -181,6 +181,113 @@ async def ping(
     return {"ok": True, "server_id": server_id}
 
 
+# Optional parts of a collection this build understands. Add to this when
+# adding a field to Collection, in the same commit, or agents will never
+# send it.
+ACCEPTS = ["configs"]
+
+
+def _store_configs(c, server_id: str, configs) -> None:
+    """
+    Record what each captured file currently says.
+
+    One row per (server, path) per CHANGE. An unchanged file touches
+    last_seen_at on the live row and writes nothing else, so a host whose
+    nginx.conf has not moved since March has one snapshot, not twenty
+    thousand.
+
+    Content is addressed by its own hash in config_blobs and shared across
+    every host and snapshot that has it. Forty hosts in a tier running the
+    same nginx.conf store the text once, which is also what makes fleet
+    drift a GROUP BY rather than a text comparison across forty rows.
+    """
+    if not configs:
+        return
+
+    reported: set[str] = set()
+
+    for cf in configs:
+        reported.add(cf.path)
+        digest = bytes.fromhex(cf.sha256)
+
+        if cf.content is not None:
+            # First sighting of this exact text anywhere in the fleet.
+            c.execute(
+                "INSERT INTO config_blobs"
+                " (sha256, content, byte_length, line_count, truncated)"
+                " VALUES(%s,%s,%s,%s,%s) ON CONFLICT (sha256) DO NOTHING",
+                (digest, cf.content, len(cf.content.encode()),
+                 len(cf.content.splitlines()), cf.truncated),
+            )
+
+        live = c.execute(
+            "SELECT id, sha256, mode, uid, gid, gone_at FROM config_snapshots"
+            " WHERE server_id = %s AND path = %s AND superseded_at IS NULL",
+            (server_id, cf.path),
+        ).fetchone()
+
+        unchanged = (
+            live is not None
+            and live["gone_at"] is None
+            and bytes(live["sha256"]) == digest
+            and live["mode"] == cf.mode
+            and live["uid"] == cf.uid
+            and live["gid"] == cf.gid
+        )
+        if unchanged:
+            c.execute(
+                "UPDATE config_snapshots SET last_seen_at = now() WHERE id = %s",
+                (live["id"],),
+            )
+            continue
+
+        # The agent sends content only when the hash differs from what it
+        # last shipped. If it believes we have this blob and we do not --
+        # a restored backup, a rebuilt control plane -- there is nothing to
+        # reference, so the snapshot is skipped rather than written with a
+        # dangling hash. It will arrive the next time the file changes, and
+        # until then the previous snapshot stands, which is honest: we do
+        # not know what it says now.
+        if cf.content is None:
+            have = c.execute(
+                "SELECT 1 FROM config_blobs WHERE sha256 = %s", (digest,)
+            ).fetchone()
+            if not have:
+                audit.record(
+                    "agent", "config.blob_missing",
+                    target_type="server", target_id=server_id,
+                    detail={"path": cf.path, "sha256": cf.sha256},
+                )
+                continue
+
+        if live is not None:
+            c.execute(
+                "UPDATE config_snapshots SET superseded_at = now() WHERE id = %s",
+                (live["id"],),
+            )
+        c.execute(
+            "INSERT INTO config_snapshots"
+            " (server_id, path, sha256, size, mode, uid, gid, mtime,"
+            "  redactions) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (server_id, cf.path, digest, cf.size, cf.mode, cf.uid, cf.gid,
+             cf.mtime, cf.redactions),
+        )
+
+    # A path that stopped being reported. Marked, not deleted: a config file
+    # disappearing is a finding, and what it used to say is what somebody
+    # will want.
+    #
+    # Only when the agent reported at least one config. An empty list means
+    # the stage failed or capture is off, and treating that as "every file
+    # was deleted" would raise the whole fleet at once.
+    c.execute(
+        "UPDATE config_snapshots SET gone_at = now()"
+        " WHERE server_id = %s AND superseded_at IS NULL AND gone_at IS NULL"
+        "   AND NOT (path = ANY(%s))",
+        (server_id, list(reported)),
+    )
+
+
 @router.post("/ingest")
 async def ingest(
     request: Request,
@@ -281,6 +388,8 @@ async def ingest(
                 (new_ids,),
             )
 
+        _store_configs(c, str(collection.server_id), collection.configs)
+
         c.execute(
             "UPDATE servers SET last_seen_at = now(), agent_version = %s, "
             "exec_monitor = %s, "
@@ -300,4 +409,17 @@ async def ingest(
         )
 
     # Endpoint rotation directives are attached here in P6, signed and probed.
-    return {"accepted": accepted, "duplicate": False}
+    #
+    # `accepts` tells the agent which optional parts of a collection this
+    # control plane understands. The Collection model forbids unknown keys,
+    # so an agent newer than its server would otherwise have every
+    # collection rejected with a 422 and discarded while reporting success
+    # -- which happened in 0.4.1 with a health field. An agent sends an
+    # optional section only after seeing it named here, so an upgrade in
+    # either order costs at most one collection interval of that section
+    # rather than the whole fleet going quiet.
+    return {
+        "accepted": accepted,
+        "duplicate": False,
+        "accepts": ACCEPTS,
+    }

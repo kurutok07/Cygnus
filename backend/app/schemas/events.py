@@ -42,6 +42,13 @@ MAX_CRON_CONTENT = 8192
 MAX_EVENTS_PER_COLLECTION = 500
 MAX_COLLECTION_BYTES = 2 * 1024 * 1024
 
+# Config capture. A single config file over 128 KiB is a generated file or a
+# mistake, and either way the diff nobody will read is not worth the bytes on
+# a link the agent shares with everything else.
+MAX_CONFIG_BYTES = 128 * 1024
+MAX_CONFIG_FILES = 80
+ConfigText = Annotated[str, Field(max_length=MAX_CONFIG_BYTES)]
+
 Text = Annotated[str, Field(max_length=512)]
 Path = Annotated[str, Field(max_length=MAX_PATH)]
 Cmdline = Annotated[str, Field(max_length=MAX_CMDLINE)]
@@ -438,6 +445,45 @@ class Event(Base):
     data: EventPayload
 
 
+class ConfigFile(Base):
+    """
+    One configuration file, as the agent is willing to describe it.
+
+    WHAT IS AND IS NOT IN HERE
+
+    `content` is REDACTED content, not the file. The agent replaces the value
+    of any line that looks like it carries a secret with a marker holding a
+    short digest of that value, so a diff can still say "the credential
+    changed" without the credential ever leaving the host. `sha256` is the
+    hash of what is in `content`, not of the file on disk -- comparing hashes
+    across hosts has to compare the thing that was actually sent, or two
+    identical configs with different secrets would read as drift.
+
+    `content` is None when this file has not changed since the agent last
+    shipped it. The hash still comes every time, so the control plane always
+    knows the current state of every captured path even when nothing moved.
+
+    Files the agent refuses to capture never appear here at all. /etc/shadow
+    is on the file-integrity watch list and must never be on this one; the
+    refusal is in the agent and is not configurable.
+    """
+
+    path: Path
+    sha256: Sha256                  # of the redacted content, see above
+    size: int                       # of the real file on disk
+    mode: int
+    uid: int
+    gid: int
+    mtime: datetime
+
+    content: ConfigText | None = None
+    truncated: bool = False
+
+    # How many values were replaced. A diff where this changes but the
+    # content hash does not is a secret that rotated and nothing else.
+    redactions: int = 0
+
+
 class AgentHealth(Base):
     collection_duration_ms: int
     failed_stages: list[Text] = Field(default_factory=list, max_length=20)
@@ -517,5 +563,18 @@ class Collection(Base):
     # A non-zero value is itself interesting: mass process churn looks exactly
     # like this. Never silently drop.
     events_truncated: int = 0
+
+    # Captured configuration, when the agent has been told the control plane
+    # understands it.
+    #
+    # Defaulted, because this model forbids extra keys: an agent that sent
+    # this to a control plane predating it would have every collection
+    # rejected with a 422 and dropped, which is a fleet going dark rather
+    # than a feature not working. The agent only sends it after an ingest
+    # response has said `accepts: ["configs"]`, so the order of an upgrade
+    # cannot break collection in either direction.
+    configs: list[ConfigFile] = Field(
+        default_factory=list, max_length=MAX_CONFIG_FILES
+    )
 
     health: AgentHealth

@@ -63,6 +63,38 @@ class Signal:
 # its own family, which fails toward alerting rather than toward silence;
 # test_every_signal_code_has_a_family is what stops it staying missing.
 SIGNAL_FAMILY: dict[str, str] = {
+    # what a configuration file now permits. These live in `auth` rather
+    # than a family of their own because that is what they are about: who
+    # may log in, and as whom. A weakened sshd_config and a successful login
+    # from a new address are the same story told twice, and corroboration
+    # should not count them as two independent angles.
+    "sshd_weakened": "auth",
+    "sshd_hardened": "auth",
+    "sshd_changed": "auth",
+    "sudo_weakened": "auth",
+    "pam_weakened": "auth",
+    # what the box serves, and from where
+    "web_config_changed": "integrity",
+    "config_changed": "integrity",
+    "config_noise": "integrity",
+    # a schedule written into a config file rather than a crontab
+    "cron_added_in_config": "schedule",
+    # what a configuration file now permits. These live in `auth` rather
+    # than a family of their own because that is what they are about: who
+    # may log in, and as whom. A weakened sshd_config and a successful login
+    # from a new address are the same story told twice, and corroboration
+    # should not count them as two independent angles.
+    "sshd_weakened": "auth",
+    "sshd_hardened": "auth",
+    "sshd_changed": "auth",
+    "sudo_weakened": "auth",
+    "pam_weakened": "auth",
+    # what the box serves, and from where
+    "web_config_changed": "integrity",
+    "config_changed": "integrity",
+    "config_noise": "integrity",
+    # a schedule written into a config file rather than a crontab
+    "cron_added_in_config": "schedule",
     # where it runs from, or where its working directory points
     "cwd_in_temp": "location",
     "cwd_in_webroot": "location",
@@ -830,7 +862,12 @@ def _score_new_web_file(f: dict, path: str) -> list[Signal]:
     return out
 
 
-def score_file(f: dict, event_type: str, known: bool) -> list[Signal]:
+def score_file(
+    f: dict,
+    event_type: str,
+    known: bool,
+    config_changes: list[dict] | None = None,
+) -> list[Signal]:
     """
     A file EXISTING is not a signal. A file CHANGING is.
 
@@ -848,8 +885,35 @@ def score_file(f: dict, event_type: str, known: bool) -> list[Signal]:
         return out
 
     if event_type == "file_changed":
-        out.append(Signal("critical_file_changed", 30 if critical else 12,
-                          f"contents changed: {path}"))
+        # When the content was captured, score what actually changed.
+        #
+        # Without this every edit to sshd_config is worth 30 points, which
+        # is wrong in both directions at once: a package upgrade that
+        # reflows comments in four files opens four incidents that mean
+        # nothing, and `PermitRootLogin yes` is buried among them at the
+        # same weight. config_changes is None when no diff was available --
+        # the file is not captured, or this is its first capture -- and the
+        # flat score is still the right answer then, because a hash really
+        # is all we know.
+        if config_changes is not None:
+            if not config_changes:
+                # Compared, and nothing meaningful moved. Recorded rather
+                # than dropped: "we looked and it was comments" is worth one
+                # line on a timeline, and silence here would be
+                # indistinguishable from the collector having failed.
+                out.append(Signal(
+                    "config_noise", 2,
+                    f"changed, but only comments or whitespace: {path}"))
+            else:
+                for change in config_changes:
+                    out.append(Signal(
+                        change["code"],
+                        int(change["weight"]),
+                        f"{change['detail']} [{path}]",
+                    ))
+        else:
+            out.append(Signal("critical_file_changed", 30 if critical else 12,
+                              f"contents changed: {path}"))
         if f.get("mode_before") != f.get("mode_after"):
             out.append(Signal("file_mode_changed", 15,
                               f"permissions changed {f.get('mode_before')} -> {f.get('mode_after')}"))
@@ -1010,7 +1074,13 @@ def triage(
             signals = score_cron(payload, known)
         elif etype in ("file_changed", "file_deleted", "file_created"):
             known = is_known("file", str(payload.get("path") or ""))
-            signals = score_file(payload, etype, known)
+            # Attached to the EVENT, not to the payload: the payload is what
+            # the agent said and is immutable, while this is an
+            # interpretation the control plane made by comparing two
+            # captures of the same file.
+            signals = score_file(
+                payload, etype, known, ev.get("config_changes")
+            )
         elif etype == "port_opened":
             known = is_known(
                 "port", f"{payload.get('proto')}:{payload.get('local_port')}"

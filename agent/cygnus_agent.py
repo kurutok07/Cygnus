@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import fnmatch
 import hashlib
 import hmac
 import json
@@ -175,6 +176,213 @@ DEFAULT_WATCH_PATHS = [
     "/var/www/html/index.php",
     "/var/www/html/.htaccess",
 ]
+
+
+# ---------------------------------------------------------------------------
+# configuration capture
+# ---------------------------------------------------------------------------
+#
+# The file-integrity watcher above reports that /etc/ssh/sshd_config changed.
+# It cannot report that PermitRootLogin went from no to yes, because it only
+# ever sends a hash. This section sends content, which is a different and
+# much more dangerous thing to do, so the rules are here at the top where
+# they can be read before the code that uses them.
+#
+# THE WATCH LIST AND THE CAPTURE LIST ARE NOT THE SAME LIST
+#
+# /etc/shadow is watched for integrity. It must never be captured. Sending
+# content for everything the integrity watcher covers would ship every
+# password hash on the host, every authorized_keys file and every
+# wp-config.php to the control plane -- turning a compromise of the control
+# plane into a compromise of the fleet's credentials, which is the one
+# property this system is built around not having.
+#
+# So capture has its own list, and the refusals below apply to it regardless
+# of what anybody puts in the config file. An operator can add a path. An
+# operator cannot make the agent send /etc/shadow.
+
+# Capture is confined to system configuration. This is the primary control:
+# a path outside these roots is refused no matter what else is true of it,
+# which keeps user data, web content and home directories out by
+# construction rather than by enumerating them.
+# Mirrors backend/app/schemas/events.py. The server's caps are what
+# actually reject a collection; these exist so the agent never builds a
+# body it knows will be refused, and a test pins the two together.
+MAX_CONFIG_BYTES = 128 * 1024
+MAX_CONFIG_FILES = 80
+
+CONFIG_ROOTS = ("/etc/", "/usr/local/etc/")
+
+# Never, whatever the config says.
+CONFIG_REFUSE_EXACT = frozenset({
+    "/etc/shadow", "/etc/shadow-",
+    "/etc/gshadow", "/etc/gshadow-",
+    "/etc/security/opasswd",            # previous passwords, same problem
+    "/etc/krb5.keytab",
+})
+
+CONFIG_REFUSE_GLOBS = (
+    # Private key material, in every spelling that turns up under /etc.
+    "*.key", "*.pem", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.asc",
+    "*/id_rsa", "*/id_dsa", "*/id_ecdsa", "*/id_ed25519",
+    "*_key",                            # e.g. ssh_host_ed25519_key
+    # Credential stores that sometimes live under /etc.
+    "*/.env", "*/.env.*", "*.htpasswd", "*/.netrc", "*/.pgpass",
+    "*/.my.cnf", "*/credentials", "*/*secret*", "*/shadow",
+)
+
+DEFAULT_CONFIG_PATHS = [
+    # Remote access. The reason this feature exists.
+    "/etc/ssh/sshd_config",
+    "/etc/ssh/sshd_config.d/*.conf",
+
+    # Privilege.
+    "/etc/sudoers",
+    "/etc/sudoers.d/*",
+    "/etc/pam.d/*",
+    "/etc/login.defs",
+    "/etc/security/limits.conf",
+
+    # What the box serves, and to whom.
+    "/etc/nginx/nginx.conf",
+    "/etc/nginx/conf.d/*.conf",
+    "/etc/nginx/sites-enabled/*",
+    "/etc/httpd/conf/httpd.conf",
+    "/etc/httpd/conf.d/*.conf",
+    "/etc/apache2/apache2.conf",
+    "/etc/apache2/conf-enabled/*.conf",
+    "/etc/apache2/sites-enabled/*",
+
+    # Where it points and what it mounts.
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/nsswitch.conf",
+    "/etc/fstab",
+
+    # Scheduling, in the one place that is a file rather than a spool.
+    "/etc/crontab",
+    "/etc/cron.d/*",
+
+    # Firewall intent, where it is declarative.
+    "/etc/firewalld/zones/*.xml",
+]
+
+
+def config_capture_refused(path: str) -> str | None:
+    """
+    Why this path must not be captured, or None if it may be.
+
+    Checked against the configured path AND against what it resolves to: a
+    symlink at /etc/ssh/extra.conf pointing to /etc/shadow would otherwise
+    walk straight through a list of filenames.
+
+    Returns a reason rather than a bool so the refusal can be logged and the
+    operator can see which rule caught it. A silent skip here would look
+    exactly like a file that does not exist.
+    """
+    candidates = [path]
+    try:
+        real = os.path.realpath(path)
+        if real != path:
+            candidates.append(real)
+    except OSError:
+        return "could not be resolved"
+
+    for p in candidates:
+        if p in CONFIG_REFUSE_EXACT:
+            return f"{p} is never captured"
+        if not p.startswith(CONFIG_ROOTS):
+            return (
+                f"{p} is outside the capture roots "
+                f"({', '.join(CONFIG_ROOTS)})"
+            )
+        for pattern in CONFIG_REFUSE_GLOBS:
+            if fnmatch.fnmatch(p, pattern):
+                return f"{p} matches the never-capture rule {pattern}"
+    return None
+
+
+# Directive names whose value is a secret. Substring match, case-insensitive.
+#
+# Deliberately narrow. Over-redaction destroys the thing the diff is for:
+# ssl_certificate_key names a PATH and is left alone, because knowing where
+# the key lives is useful and the path is not the key. `key` on its own is
+# not in here for the same reason.
+_SECRET_DIRECTIVE = re.compile(
+    r"(?i)\b[\w.\-]*"
+    r"(?:pass(?:w(?:or)?d)?|secret|token|api[_-]?key|private[_-]?key"
+    r"|access[_-]?key|credential|auth[_-]?pass)"
+    r"[\w.\-]*\b"
+)
+
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_PEM_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+
+
+def _redaction_marker(value: str) -> str:
+    """
+    Stands in for a secret, and carries enough to tell whether it changed.
+
+    The digest is the point. Without it a rotated credential and an untouched
+    one produce identical text, so the one config change an operator most
+    wants to see -- the password changed and nobody said so -- would be
+    invisible. Eight hex characters is too little to attack offline and
+    enough to differ when the value does.
+    """
+    return "<redacted:%s>" % sha256_text(value)[:8]
+
+
+def redact_config(text: str) -> tuple[str, int]:
+    """
+    Replace secret values with markers. Returns the text and a count.
+
+    Line-oriented, because every format this captures is: sshd_config,
+    sudoers, nginx, apache, ini and the /etc one-liners. A format where a
+    secret can span lines is not one of them, with the exception of PEM
+    blocks, which are handled whole.
+    """
+    out: list[str] = []
+    redactions = 0
+    in_pem = False
+
+    for line in text.splitlines(keepends=True):
+        if in_pem:
+            if _PEM_END.search(line):
+                in_pem = False
+            continue
+        if _PEM_BEGIN.search(line):
+            # The whole block goes, replaced by one marker. A private key in
+            # a config file is worth knowing about; its bytes are not.
+            in_pem = True
+            redactions += 1
+            out.append("<redacted: inline private key>\n")
+            continue
+
+        m = _SECRET_DIRECTIVE.search(line)
+        if not m:
+            out.append(line)
+            continue
+
+        # Everything after the directive and its separator is the value.
+        rest = line[m.end():]
+        sep = re.match(r"[ \t]*[:=]?[ \t]*", rest)
+        head = line[: m.end()] + rest[: sep.end()]
+        value = rest[sep.end():].rstrip("\r\n")
+        if not value.strip():
+            out.append(line)
+            continue
+
+        redactions += 1
+        out.append(head + _redaction_marker(value) + "\n")
+
+    if in_pem:
+        # Truncated mid-block. Say so rather than letting the tail of a key
+        # through on the next capture.
+        out.append("<redacted: unterminated private key block>\n")
+        redactions += 1
+
+    return "".join(out), redactions
+
 
 # Where web content lives, across the control panels that actually exist.
 #
@@ -587,6 +795,22 @@ class Config:
     def webroots(self) -> list[str]:
         return self.getlist("watch", "webroots", DEFAULT_WEBROOTS)
 
+    @property
+    def config_paths(self) -> list[str]:
+        """
+        Separate from watch_paths, and that separation is the safety rule.
+
+        watch_paths exists to notice that a file changed and includes
+        /etc/shadow. config_paths exists to send content. Reusing one list
+        for both would ship every password hash on the host the first time
+        somebody widened it.
+        """
+        return self.getlist("config", "paths", DEFAULT_CONFIG_PATHS)
+
+    @property
+    def capture_configs(self) -> bool:
+        return self.getbool("config", "capture", True)
+
     def save(self, updates: dict[str, str]) -> None:
         if not self.cp.has_section("agent"):
             self.cp.add_section("agent")
@@ -661,6 +885,22 @@ CREATE TABLE IF NOT EXISTS webroot_files (
   last_seen TEXT NOT NULL
 );
 
+-- What was last SHIPPED, not what was last seen. The difference matters:
+-- a collection that never arrived must re-send its content, or the control
+-- plane holds nothing for that file until somebody next edits it.
+CREATE TABLE IF NOT EXISTS configs (
+  path TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL,
+  shipped_at TEXT NOT NULL
+);
+
+-- Small key/value store for things learned from the control plane.
+-- Currently just which optional parts of the collection it accepts.
+CREATE TABLE IF NOT EXISTS meta (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS outbox (
   agent_run_id TEXT PRIMARY KEY,
   body TEXT NOT NULL,
@@ -683,6 +923,33 @@ CREATE TABLE IF NOT EXISTS pkg_cache (
 
 
 class State:
+    def server_accepts(self, name: str) -> bool:
+        """
+        Whether the control plane has said it understands this part of a
+        collection.
+
+        False until proven otherwise, and that default is the whole point.
+        The Collection model forbids unknown keys, so sending an optional
+        section to a server that predates it gets every collection rejected
+        with a 422 and discarded -- the agent reports success, the control
+        plane receives nothing, and the fleet page shows a host reporting
+        normally. That has happened here before, in 0.4.1, with a health
+        field.
+        """
+        row = self.db.execute(
+            "SELECT v FROM meta WHERE k = 'accepts'"
+        ).fetchone()
+        return bool(row) and name in (row["v"] or "").split(",")
+
+    def record_accepts(self, names) -> None:
+        value = ",".join(sorted({str(n) for n in (names or [])}))
+        self.db.execute(
+            "INSERT INTO meta(k, v) VALUES('accepts', ?) "
+            "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            (value,),
+        )
+        self.db.commit()
+
     def __init__(self, path: str = STATE_DB):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         try:
@@ -1806,6 +2073,94 @@ class Collector:
             ],
         )
 
+
+    # -- configuration -----------------------------------------------------
+
+    def collect_configs(self) -> list[dict]:
+        """
+        Capture the configuration files this host is willing to show.
+
+        Returns what goes in the collection's `configs` list. Content is
+        included only for files whose redacted hash differs from what was
+        last shipped; everything else sends its hash alone, so the control
+        plane always knows the current state of every captured path without
+        re-sending a megabyte of unchanged nginx every ten minutes.
+        """
+        known = {
+            r["path"]: r["sha256"]
+            for r in self.state.db.execute(
+                "SELECT path, sha256 FROM configs"
+            ).fetchall()
+        }
+        out: list[dict] = []
+        refused = 0
+
+        for pattern in self.cfg.config_paths:
+            for path in sorted(glob(pattern)):
+                if len(out) >= MAX_CONFIG_FILES:
+                    break
+
+                reason = config_capture_refused(path)
+                if reason is not None:
+                    refused += 1
+                    log(f"config: refusing {reason}")
+                    continue
+
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                # Symlinks are resolved by config_capture_refused for the
+                # purpose of the rules, but are not followed here: the file
+                # that gets read is the one named.
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+
+                try:
+                    with open(path, "rb") as fh:
+                        raw = fh.read(MAX_CONFIG_BYTES + 1)
+                except OSError:
+                    continue
+
+                truncated = len(raw) > MAX_CONFIG_BYTES
+                if truncated:
+                    raw = raw[:MAX_CONFIG_BYTES]
+
+                # A config with a NUL in it is not a config. Report that it
+                # exists and move on rather than shipping a binary as text.
+                if b"\x00" in raw:
+                    log(f"config: {path} looks binary, sending metadata only")
+                    continue
+
+                try:
+                    text = raw.decode("utf-8", errors="replace")
+                except Exception:
+                    continue
+
+                text, redactions = redact_config(text)
+                digest = sha256_text(text)
+
+                entry = {
+                    "path": path,
+                    "sha256": digest,
+                    "size": st.st_size,
+                    "mode": stat.S_IMODE(st.st_mode),
+                    "uid": st.st_uid,
+                    "gid": st.st_gid,
+                    "mtime": iso(
+                        datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                    ),
+                    "truncated": truncated,
+                    "redactions": redactions,
+                }
+                if known.get(path) != digest:
+                    entry["content"] = text
+                out.append(entry)
+
+        if refused:
+            log(f"config: {refused} path(s) refused by the capture rules")
+        return out
+
     # -- auth log ----------------------------------------------------------
 
     SSH_FAIL = re.compile(
@@ -2359,6 +2714,20 @@ class Collector:
         self.stage("collect_files", self.collect_files)
         self.stage("collect_webroot_files", self.collect_webroot_files)
         self.stage("collect_auth", self.collect_auth)
+
+        # Only when the control plane has said it understands them. The
+        # Collection model forbids unknown keys, so an agent that sent this
+        # to a server predating it would have every collection rejected with
+        # a 422 and dropped -- a fleet going dark rather than one feature not
+        # working. See ship(): the capability comes back on the ingest
+        # response, so the first collection after an upgrade carries no
+        # configs and every one after it does.
+        self.configs: list[dict] = []
+        if self.cfg.capture_configs and self.state.server_accepts("configs"):
+            self.stage(
+                "collect_configs",
+                lambda: setattr(self, "configs", self.collect_configs()),
+            )
         # Last, so on a quiet box it inherits what the other stages did not
         # spend. Exec shapes are the one thing there can always be more of.
         self.stage("collect_execs", self.collect_execs)
@@ -2371,7 +2740,7 @@ class Collector:
         except OSError:
             db_bytes = 0
 
-        return {
+        body = {
             "schema_version": SCHEMA_VERSION,
             "agent_run_id": str(uuid.uuid4()),
             "server_id": self.cfg.server_id,
@@ -2417,6 +2786,16 @@ class Collector:
                 "webroot_first_sweep": self.webroot_first_sweep,
             },
         }
+
+        # Only when the control plane has said it understands them. An EMPTY
+        # list is still a key, and the Collection model forbids keys it does
+        # not know, so sending `configs: []` to an older server would be
+        # exactly as fatal as sending content: 422, collection discarded,
+        # agent reports success.
+        if self.cfg.capture_configs and self.state.server_accepts("configs"):
+            body["configs"] = self.configs
+
+        return body
 
 
 # ---------------------------------------------------------------------------
@@ -2474,6 +2853,38 @@ def post_json(cfg: Config, path: str, body: dict, secret: str | None) -> dict:
         return json.loads(raw or b"{}")
 
 
+def _record_shipped_configs(state: State, body: dict) -> None:
+    """
+    Remember which config contents the control plane now holds.
+
+    Recorded on ACCEPTANCE, not at capture time. If this ran when the file
+    was read, a collection lost in transit would leave the agent believing
+    the content had been delivered, and the control plane would hold nothing
+    for that file until somebody next edited it -- which for a config is
+    measured in months.
+
+    Draining happens oldest-first, so when a backlog clears, the newest
+    collection writes last and wins.
+    """
+    configs = body.get("configs")
+    if not configs:
+        return
+    rows = [
+        (c["path"], c["sha256"], iso(now()))
+        for c in configs
+        if c.get("content") is not None
+    ]
+    if not rows:
+        return
+    state.db.executemany(
+        "INSERT INTO configs(path, sha256, shipped_at) VALUES(?,?,?) "
+        "ON CONFLICT(path) DO UPDATE SET sha256=excluded.sha256, "
+        "shipped_at=excluded.shipped_at",
+        rows,
+    )
+    state.commit()
+
+
 def ship(cfg: Config, state: State, collection: dict) -> bool:
     """Queue then drain. Nothing is dropped because the network was down."""
     state.db.execute(
@@ -2499,6 +2910,11 @@ def ship(cfg: Config, state: State, collection: dict) -> bool:
             resp = post_json(cfg, "/api/v1/ingest", body, cfg.secret)
             state.db.execute("DELETE FROM outbox WHERE agent_run_id=?", (row["agent_run_id"],))
             state.commit()
+            # What this control plane understands. Sent on every ingest
+            # response, so an agent learns it within one interval of either
+            # side being upgraded, in either order.
+            state.record_accepts(resp.get("accepts"))
+            _record_shipped_configs(state, body)
             handle_directives(cfg, resp)
         except urllib.error.HTTPError as exc:
             if exc.code in (400, 409, 422):

@@ -4,8 +4,9 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
-from .api import (actions, admin, analysis, auth, cases, dashboard,
-                  entities, findings, ingest, reports, stream, timeline)
+from .api import (actions, admin, analysis, auth, cases, configs,
+                  dashboard, entities, findings, ingest, reports,
+                  stream, timeline)
 
 app = FastAPI(
     title="Cygnus",
@@ -25,6 +26,7 @@ app.include_router(findings.router)
 app.include_router(entities.router)
 app.include_router(timeline.router)
 app.include_router(cases.router)
+app.include_router(configs.router)
 
 
 @app.get("/healthz")

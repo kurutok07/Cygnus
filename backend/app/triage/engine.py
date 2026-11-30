@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from .. import audit
 from ..db import conn, one, query
 from . import detector_fault, rules
+from .config_diff import notable_config_changes
 from .rules import Finding, cluster_key_for, normalize_cmdline, triage
 
 BATCH = 2000
@@ -221,6 +222,53 @@ def _persist(server_id: str, findings: list[Finding]) -> int:
     return created
 
 
+def _attach_config_changes(server_id: str, rows: list[dict]) -> None:
+    """
+    For each file_changed event on a captured path, work out which
+    directives moved and hang the answer on the event.
+
+    This is the only place the control plane adds to what the agent said,
+    and it is added beside the payload rather than inside it: a payload is
+    an immutable fact from the host, this is an interpretation made here.
+
+    Two captures are needed and often only one exists -- the file is not
+    captured, or this is its first capture since the feature was switched
+    on. Nothing is attached then, and score_file falls back to the flat
+    "a critical file changed" score, which is the honest answer when a hash
+    really is all that is known.
+    """
+    paths = sorted({
+        (r["payload"] or {}).get("path")
+        for r in rows
+        if r["event_type"] == "file_changed" and (r["payload"] or {}).get("path")
+    })
+    if not paths:
+        return
+
+    versions: dict[str, list[str]] = {}
+    for row in query(
+        "SELECT path, content FROM ("
+        "  SELECT s.path, b.content,"
+        "         row_number() OVER (PARTITION BY s.path"
+        "                            ORDER BY s.captured_at DESC) AS rank"
+        "  FROM config_snapshots s JOIN config_blobs b ON b.sha256 = s.sha256"
+        "  WHERE s.server_id = %s AND s.path = ANY(%s)"
+        ") t WHERE rank <= 2 ORDER BY path, rank",
+        (server_id, paths),
+    ):
+        versions.setdefault(row["path"], []).append(row["content"])
+
+    for r in rows:
+        if r["event_type"] != "file_changed":
+            continue
+        path = (r["payload"] or {}).get("path")
+        pair = versions.get(path or "")
+        if not pair or len(pair) < 2:
+            continue
+        after, before = pair[0], pair[1]
+        r["config_changes"] = notable_config_changes(before, after, path)
+
+
 def run_for_server(server_id: str) -> dict:
     server = one("SELECT * FROM servers WHERE id = %s", (server_id,))
     if not server:
@@ -291,6 +339,8 @@ def run_for_server(server_id: str) -> dict:
         }
         for e in events
     ]
+
+    _attach_config_changes(server_id, rows)
 
     baseline, suppressed = _load_baseline(server_id)
     tally: dict[str, int] = {}
