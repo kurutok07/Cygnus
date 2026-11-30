@@ -146,7 +146,11 @@ def fleet_timeline(
             status_code=400,
             detail=f"unknown kinds: {', '.join(sorted(unknown))}",
         )
-    if "case_note" in want and not case_id:
+    # Asking for case notes without a case is an error; getting them in the
+    # default set without one is not. `kinds`, not `want`: want defaults to
+    # every kind, so checking it there rejected every unfiltered request --
+    # which is what eight tests caught.
+    if kinds and "case_note" in kinds and not case_id:
         raise HTTPException(
             status_code=400,
             detail="the case_note kind needs a case_id",
