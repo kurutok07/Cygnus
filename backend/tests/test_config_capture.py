@@ -323,19 +323,6 @@ def test_the_server_advertises_what_it_accepts():
 
 
 @posix_only
-def test_resolv_conf_is_capturable_on_a_systemd_host():
-    """
-    /etc/resolv.conf is a symlink into /run on every systemd-resolved host,
-    which is most of them. Judging the resolved path against the capture
-    roots alone refused a path shipped in the defaults, on every server --
-    which is what test_no_capture_path_is_a_credential_file found.
-    """
-    assert ag.config_capture_refused(
-        "/run/systemd/resolve/stub-resolv.conf"
-    ) is None
-
-
-@posix_only
 def test_a_link_out_of_the_system_directories_is_still_refused(monkeypatch, tmp_path):
     """
     The exception is narrow, and this is what it must not become.
@@ -356,11 +343,36 @@ def test_a_link_out_of_the_system_directories_is_still_refused(monkeypatch, tmp_
     assert ag.config_capture_refused(str(link)) is not None
 
 
-@posix_only
-def test_a_link_into_run_secrets_is_still_refused(monkeypatch, tmp_path):
+@pytest.mark.parametrize("path,target,captured", [
+    # The case that broke: resolv.conf is a link into /run on every
+    # systemd-resolved host, which is most of them.
+    ("/etc/resolv.conf", "/run/systemd/resolve/stub-resolv.conf", True),
+    # A plain file is unaffected.
+    ("/etc/ssh/sshd_config", "/etc/ssh/sshd_config", True),
+    # The attack the resolution rule exists for: somebody who can write
+    # into a config directory points a .conf at a file they cannot read,
+    # and the agent, which is root, reads it for them.
+    ("/etc/nginx/conf.d/x.conf", "/home/student/secrets.txt", False),
+    ("/etc/nginx/conf.d/x.conf", "/etc/shadow", False),
+    # /run is an allowed link target, so the never-capture globs are what
+    # has to stop this one.
+    ("/etc/nginx/conf.d/x.conf", "/run/secrets/db_password", False),
+    ("/etc/nginx/conf.d/x.conf", "/etc/ssl/private/site.key", False),
+])
+def test_where_a_config_symlink_may_point(monkeypatch, path, target, captured):
     """
-    /run is allowed as a link target so that resolv.conf works. /run also
-    holds secrets on container hosts, and the never-capture globs are
-    applied to the resolved path for exactly this case.
+    Table-driven with realpath stubbed, rather than by making real
+    symlinks.
+
+    The first version of this asserted against the runner's own
+    /etc/resolv.conf, which is a symlink on a systemd host and a plain
+    file on a container -- so it tested the filesystem it happened to run
+    on. Stubbing the resolution tests the branch, and works on Windows
+    too, where realpath rewrites a POSIX path onto the current drive and
+    every assertion about one becomes vacuous.
     """
-    assert ag.config_capture_refused("/run/secrets/db_password") is not None
+    monkeypatch.setattr(
+        ag.os.path, "realpath", lambda p: target if p == path else p
+    )
+    reason = ag.config_capture_refused(path)
+    assert (reason is None) is captured, reason
